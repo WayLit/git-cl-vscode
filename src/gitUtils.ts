@@ -162,12 +162,14 @@ export function getRenames(status: ReadonlyMap<string, string>): ReadonlyMap<str
  * commit of just these paths would commit only the addition or the deletion.
  * Returns the paths that are missing.
  */
-export function findSplitRenames(files: readonly string[], status: ReadonlyMap<string, string>): { present: string; missing: string }[] {
+export function findSplitRenames(files: readonly string[], status: ReadonlyMap<string, string>): { present: string; missing: string; missingIsOld: boolean }[] {
 	const set = new Set(files);
-	const split: { present: string; missing: string }[] = [];
+	const split: { present: string; missing: string; missingIsOld: boolean }[] = [];
 	for (const [newPath, oldPath] of getRenames(status)) {
 		if (set.has(newPath) !== set.has(oldPath)) {
-			split.push(set.has(newPath) ? { present: newPath, missing: oldPath } : { present: oldPath, missing: newPath });
+			split.push(set.has(newPath)
+				? { present: newPath, missing: oldPath, missingIsOld: true }
+				: { present: oldPath, missing: newPath, missingIsOld: false });
 		}
 	}
 	return split;
@@ -331,15 +333,15 @@ export async function findStashEntry(record: StashIdentity, name: string, gitRoo
 }
 
 /**
- * Like findStashEntry, but for a record without `stash_commit`, 'ambiguous'
- * if several stashes match: a changelist of the same name may have been
- * stashed in another worktree (even with the same message), and taking the
- * newest could apply and drop that one.
+ * Like findStashEntry, but for a record without `stash_commit` that matches
+ * several stashes, all of them, newest first: a changelist of the same name
+ * may have been stashed in another worktree (even with the same message),
+ * and taking the newest could apply and drop that one.
  */
-export async function findStashEntryUnambiguous(record: StashIdentity, name: string, gitRoot: string): Promise<StashEntry | 'ambiguous' | undefined> {
+export async function findStashEntryUnambiguous(record: StashIdentity, name: string, gitRoot: string): Promise<StashEntry | { ambiguous: StashEntry[] } | undefined> {
 	const entries = (await gitStashList(gitRoot) ?? []).filter(e => stashEntryMatches(e, record, name));
 	const byCommit = typeof record.stash_commit === 'string' && record.stash_commit;
-	return !byCommit && new Set(entries.map(e => e.commit)).size > 1 ? 'ambiguous' : entries[0];
+	return !byCommit && new Set(entries.map(e => e.commit)).size > 1 ? { ambiguous: entries } : entries[0];
 }
 
 /** Find the current reference (e.g. "stash@{2}") of a stash record's stash. */

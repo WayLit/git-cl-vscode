@@ -150,8 +150,8 @@ describe('getGitStatus', () => {
 		const status = parseGitStatus('R  new.ts\0old.ts\0R  b2.ts\0b1.ts\0 M x.ts\0');
 		expect(findSplitRenames(['new.ts', 'old.ts', 'x.ts', 'b1.ts', 'b2.ts'], status)).toEqual([]);
 		expect(findSplitRenames(['new.ts', 'b1.ts'], status)).toEqual([
-			{ present: 'new.ts', missing: 'old.ts' },
-			{ present: 'b1.ts', missing: 'b2.ts' },
+			{ present: 'new.ts', missing: 'old.ts', missingIsOld: true },
+			{ present: 'b1.ts', missing: 'b2.ts', missingIsOld: false },
 		]);
 	});
 

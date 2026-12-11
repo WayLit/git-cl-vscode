@@ -294,10 +294,10 @@ describe('applyStashedChangelist', () => {
 		expect(await findStashEntryUnambiguous({}, 'one', repo)).toMatchObject({ commit: first.commit });
 		write('a.txt', 'two\n');
 		const second = await stash('one', ['a.txt']);
-		expect(await findStashEntryUnambiguous({}, 'one', repo)).toBe('ambiguous');
+		expect(await findStashEntryUnambiguous({}, 'one', repo)).toMatchObject({ ambiguous: [{ commit: second.commit }, { commit: first.commit }] });
 		expect(await findStashEntryUnambiguous({ stash_commit: first.commit }, 'one', repo)).toMatchObject({ commit: first.commit });
 		// The test helper gives both the same message
-		expect(await findStashEntryUnambiguous({ stash_message: second.message }, 'one', repo)).toBe('ambiguous');
+		expect(await findStashEntryUnambiguous({ stash_message: second.message }, 'one', repo)).toMatchObject({ ambiguous: [{ commit: second.commit }, { commit: first.commit }] });
 		expect(await findStashEntryUnambiguous({ stash_commit: second.commit }, 'one', repo)).toMatchObject({ commit: second.commit });
 	});
 

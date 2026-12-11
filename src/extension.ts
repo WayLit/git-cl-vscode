@@ -560,10 +560,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			const split = findSplitRenames(trackedFiles, gitStatusMap);
 			if (split.length > 0) {
 				const shown = split.slice(0, 3).map(({ present, missing }) => `${present} ↔ ${missing}`).join(', ');
+				// An old path recreated in the work tree would be committed with
+				// its new contents rather than as the staged deletion
+				const recreated = split.some(({ missing, missingIsOld }) =>
+					missingIsOld && fs.existsSync(path.join(gitRoot, missing)));
 				const answer = await vscode.window.showWarningMessage(
 					`${split.length} staged rename(s) have only one side in changelist "${name}": ${shown}${split.length > 3 ? ', ...' : ''}. Committing only one side commits just the addition or the deletion.`,
 					{ modal: true },
-					'Include Both Sides',
+					...(recreated ? [] : ['Include Both Sides']),
 					'Commit Anyway'
 				);
 				if (answer === 'Include Both Sides') {
@@ -1644,12 +1648,21 @@ async function unstashSingleChangelist(
 	store.load();
 
 	// Find the stash: by its commit hash, else by its message
-	const stashEntry = await findStashEntryUnambiguous(metadata, name, gitRoot);
-	if (stashEntry === 'ambiguous') {
-		vscode.window.showErrorMessage(
-			`git-cl: Several git stashes match changelist "${name}", and its record does not say which is its own (it predates stash_commit). Apply the right one with git stash apply, then use "Prune Changelists" to remove the record.`
+	const found = await findStashEntryUnambiguous(metadata, name, gitRoot);
+	let stashEntry = found && 'ambiguous' in found ? undefined : found;
+	if (found && 'ambiguous' in found) {
+		// The record predates stash_commit; let the user say which stash is its own
+		const picked = await vscode.window.showQuickPick(
+			found.ambiguous.map(entry => ({ label: entry.ref, description: entry.message, entry })),
+			{
+				title: `Several git stashes match changelist "${name}"`,
+				placeHolder: 'Pick the stash of this changelist (others may belong to another worktree)',
+			}
 		);
-		return 'failed';
+		if (!picked) {
+			return 'failed';
+		}
+		stashEntry = picked.entry;
 	}
 	if (!stashEntry) {
 		vscode.window.showErrorMessage(
