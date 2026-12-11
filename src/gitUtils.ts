@@ -1,4 +1,6 @@
 import { execFile } from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 
 /** Result of parsing git status --porcelain output */
@@ -6,8 +8,30 @@ export type GitStatusMap = Map<string, string>;
 
 /** A single stash entry from git stash list */
 export interface StashEntry {
+	/** e.g. "stash@{0}" */
 	ref: string;
+	/** Commit hash of the stash */
+	commit: string;
+	/** Reflog subject, e.g. "On main: git-cl-stash:one:..." */
 	message: string;
+}
+
+/** What identifies a changelist's stash: the fields of its stash record. */
+export interface StashIdentity {
+	stash_commit?: unknown;
+	stash_message?: unknown;
+}
+
+/**
+ * Set for commits the extension makes, so that a post-commit hook running
+ * `git cl prune` leaves the changelists alone, as for `git cl commit`.
+ */
+export const NO_PRUNE_ENV = 'GIT_CL_NO_PRUNE';
+
+interface ExecOptions {
+	env?: NodeJS.ProcessEnv;
+	/** Written to the command's stdin */
+	input?: string;
 }
 
 /** Options for gitDiff */
@@ -19,17 +43,42 @@ export interface DiffOptions {
  * Execute a git command using execFile (no shell) for safety.
  * All commands run with cwd set to the given directory.
  */
-function execGit(args: string[], cwd: string): Promise<string> {
+function execGit(args: string[], cwd: string, options: ExecOptions = {}): Promise<string> {
 	return new Promise((resolve, reject) => {
-		execFile('git', args, { cwd, maxBuffer: 10 * 1024 * 1024 }, (error, stdout, stderr) => {
+		const child = execFile('git', args, { cwd, env: options.env, maxBuffer: 10 * 1024 * 1024 }, (error, stdout, stderr) => {
 			if (error) {
 				const msg = stderr.trim() || stdout.trim() || error.message;
-				reject(new Error(`git ${args[0]} failed: ${msg}`));
+				reject(new GitError(`git ${args[0]} failed: ${msg}`, `${stdout}\n${stderr}`));
 				return;
 			}
 			resolve(stdout);
 		});
+		if (options.input !== undefined) {
+			child.stdin?.end(options.input);
+		}
 	});
+}
+
+/** A failed git command, with everything it printed. */
+export class GitError extends Error {
+	constructor(message: string, readonly output: string) {
+		super(message);
+		this.name = 'GitError';
+	}
+}
+
+/**
+ * Mark paths as literal file names for Git, not pathspec patterns, so that
+ * `[ab].txt` does not also match `a.txt` and a leading `:` is not magic.
+ * If GIT_LITERAL_PATHSPECS is set, Git already reads every path literally
+ * and rejects the prefix, so the paths are returned unchanged.
+ */
+export function literalPathspecs(paths: readonly string[]): string[] {
+	const env = (process.env.GIT_LITERAL_PATHSPECS ?? '').trim().toLowerCase();
+	if (['1', 'true', 'yes', 'on'].includes(env)) {
+		return [...paths];
+	}
+	return paths.map(p => `:(literal)${p}`);
 }
 
 /**
@@ -60,27 +109,43 @@ export async function getGitDir(cwd: string): Promise<string> {
 }
 
 /**
- * Runs `git status --porcelain` and returns a parsed map of
+ * Parse the output of `git status --porcelain -z` into a map of
+ * file path → 2-character status code (e.g., " M", "??", "A ").
+ *
+ * The -z form gives paths exactly as they are; without it Git quotes paths
+ * with spaces and escapes non-ASCII characters. For a rename, the old path
+ * is recorded as a staged deletion ("D "), as git-cl does, so a changelist
+ * entry with the old path still has a status.
+ */
+export function parseGitStatus(output: string): GitStatusMap {
+	const result: GitStatusMap = new Map();
+	const fields = output.split('\0');
+	let i = 0;
+	while (i < fields.length) {
+		const field = fields[i++];
+		if (field.length < 4) {
+			continue; // trailing empty field
+		}
+		const status = field.substring(0, 2);
+		const filePath = field.substring(3);
+		// A rename or copy is followed by a field with the original path
+		if (status.includes('R') || status.includes('C')) {
+			const origPath = fields[i++];
+			if (status.startsWith('R') && origPath && !result.has(origPath)) {
+				result.set(origPath, 'D ');
+			}
+		}
+		result.set(filePath, status);
+	}
+	return result;
+}
+
+/**
+ * Runs `git status --porcelain -z` and returns a parsed map of
  * relative file path → 2-character status code (e.g., " M", "??", "A ").
  */
 export async function getGitStatus(gitRoot: string): Promise<GitStatusMap> {
-	const output = await execGit(['status', '--porcelain'], gitRoot);
-	const result: GitStatusMap = new Map();
-	for (const line of output.split('\n')) {
-		if (line.length < 4) {
-			continue;
-		}
-		const status = line.substring(0, 2);
-		let filePath = line.substring(3);
-		// Handle renamed files: "R  old -> new"
-		const arrowIndex = filePath.indexOf(' -> ');
-		if (arrowIndex !== -1) {
-			filePath = filePath.substring(arrowIndex + 4);
-		}
-		// Normalize path separators to forward slashes
-		result.set(filePath.split(path.sep).join('/'), status);
-	}
-	return result;
+	return parseGitStatus(await execGit(['status', '--porcelain', '-z'], gitRoot));
 }
 
 /**
@@ -91,7 +156,7 @@ export async function gitAdd(files: string[], gitRoot: string): Promise<void> {
 	if (files.length === 0) {
 		return;
 	}
-	await execGit(['add', '--', ...files], gitRoot);
+	await execGit(['add', '--', ...literalPathspecs(files)], gitRoot);
 }
 
 /**
@@ -101,7 +166,7 @@ export async function gitReset(files: string[], gitRoot: string): Promise<void> 
 	if (files.length === 0) {
 		return;
 	}
-	await execGit(['reset', 'HEAD', '--', ...files], gitRoot);
+	await execGit(['reset', '--quiet', 'HEAD', '--', ...literalPathspecs(files)], gitRoot);
 }
 
 /**
@@ -111,12 +176,15 @@ export async function gitCheckout(files: string[], gitRoot: string): Promise<voi
 	if (files.length === 0) {
 		return;
 	}
-	await execGit(['checkout', 'HEAD', '--', ...files], gitRoot);
+	await execGit(['checkout', 'HEAD', '--', ...literalPathspecs(files)], gitRoot);
 }
 
 /**
- * Commits specified files with the given message.
- * Files are staged first via `git add`, then committed.
+ * Commits the specified files, and only those, with the given message:
+ * `git commit -- <paths>` takes their working tree content and leaves
+ * whatever else is staged (for example files of other changelists) alone.
+ * Files must be known to Git. A post-commit hook running `git cl prune`
+ * is told to skip this commit.
  */
 export async function gitCommit(files: string[], message: string, gitRoot: string): Promise<void> {
 	if (files.length === 0) {
@@ -125,10 +193,9 @@ export async function gitCommit(files: string[], message: string, gitRoot: strin
 	if (!message || message.trim().length === 0) {
 		throw new Error('Commit message cannot be empty');
 	}
-	// Stage the files first
-	await gitAdd(files, gitRoot);
-	// Commit only the staged files
-	await execGit(['commit', '-m', message], gitRoot);
+	await execGit(['commit', '-m', message, '--', ...literalPathspecs(files)], gitRoot, {
+		env: { ...process.env, [NO_PRUNE_ENV]: '1' },
+	});
 }
 
 /**
@@ -141,7 +208,7 @@ export async function gitDiff(files: string[], gitRoot: string, options?: DiffOp
 		args.push('--staged');
 	}
 	if (files.length > 0) {
-		args.push('--', ...files);
+		args.push('--', ...literalPathspecs(files));
 	}
 	return execGit(args, gitRoot);
 }
@@ -157,7 +224,7 @@ export async function gitStashPush(message: string, gitRoot: string, files?: str
 		args.push('--include-untracked');
 	}
 	if (files && files.length > 0) {
-		args.push('--', ...files);
+		args.push('--', ...literalPathspecs(files));
 	}
 	await execGit(args, gitRoot);
 }
@@ -177,30 +244,262 @@ export async function gitStashPop(ref: string, gitRoot: string): Promise<void> {
 }
 
 /**
- * Lists stash entries with their references and messages.
+ * Lists stash entries with their references, commit hashes and messages,
+ * newest first. Returns null if `git stash list` fails, so that callers
+ * never mistake a Git error for an empty stash list.
  */
-export async function gitStashList(gitRoot: string): Promise<StashEntry[]> {
+export async function gitStashList(gitRoot: string): Promise<StashEntry[] | null> {
 	let output: string;
 	try {
-		output = await execGit(['stash', 'list'], gitRoot);
+		output = await execGit(['stash', 'list', '--format=%gd%x00%H%x00%gs'], gitRoot);
 	} catch {
-		return [];
+		return null;
 	}
 	const entries: StashEntry[] = [];
 	for (const line of output.split('\n')) {
-		if (!line.trim()) {
-			continue;
+		const parts = line.split('\0');
+		if (parts.length === 3) {
+			entries.push({ ref: parts[0], commit: parts[1], message: parts[2] });
 		}
-		// Format: "stash@{0}: On branch: message"
-		const colonIndex = line.indexOf(':');
-		if (colonIndex === -1) {
-			continue;
-		}
-		const ref = line.substring(0, colonIndex);
-		const message = line.substring(colonIndex + 2);
-		entries.push({ ref, message });
 	}
 	return entries;
+}
+
+/**
+ * Tell whether a stash list entry is the stash of a stash record, as git-cl
+ * does: by `stash_commit` if the record has one, else by the full
+ * `stash_message`, else by the prefix `git-cl-stash:<name>:`. The message
+ * alone is not unique: worktrees share the stash list, so a changelist of
+ * the same name stashed in another worktree can have the same message.
+ */
+export function stashEntryMatches(entry: StashEntry, record: StashIdentity, name: string): boolean {
+	if (typeof record.stash_commit === 'string' && record.stash_commit) {
+		return entry.commit === record.stash_commit;
+	}
+	if (typeof record.stash_message === 'string' && record.stash_message) {
+		return entry.message.endsWith(': ' + record.stash_message);
+	}
+	return entry.message.includes(`git-cl-stash:${name}:`);
+}
+
+/** Find the current reference (e.g. "stash@{2}") of a stash record's stash. */
+export async function findStashRef(record: StashIdentity, name: string, gitRoot: string): Promise<string | undefined> {
+	const entries = await gitStashList(gitRoot) ?? [];
+	return entries.find(e => stashEntryMatches(e, record, name))?.ref;
+}
+
+/**
+ * Names of stash records whose Git stash no longer exists, for example
+ * because it was popped or dropped with plain git. Empty if the stash list
+ * cannot be read, so that a Git error never makes records look orphaned.
+ */
+export async function findOrphanedStashes(records: Readonly<Record<string, StashIdentity>>, gitRoot: string): Promise<string[]> {
+	const names = Object.keys(records);
+	if (names.length === 0) {
+		return [];
+	}
+	const entries = await gitStashList(gitRoot);
+	if (entries === null) {
+		return [];
+	}
+	return names.filter(name => !entries.some(e => stashEntryMatches(e, records[name], name))).sort();
+}
+
+/** Commit hash of the newest stash, or undefined if there is none. */
+export async function getNewestStashCommit(gitRoot: string): Promise<string | undefined> {
+	try {
+		return (await execGit(['rev-parse', '--verify', '--quiet', 'refs/stash'], gitRoot)).trim() || undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+async function revParse(spec: string, gitRoot: string): Promise<string | undefined> {
+	try {
+		return (await execGit(['rev-parse', '--verify', '--quiet', spec], gitRoot)).trim() || undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Returns a stash commit that holds only the changes of the given files.
+ *
+ * `git stash push -- <paths>` records the whole index: files outside
+ * <paths> that were staged at the time are in the stash too, and applying
+ * it would bring their staged changes back, for example restore a file
+ * deleted since. This builds a copy of the stash whose trees equal its base
+ * commit except for the given files, with the same parents (so untracked
+ * files in <stash>^3 come along). The copy is not added to the stash list.
+ * Port of git-cl's clutil_stash_for_files().
+ *
+ * @returns the commit to apply; stashRef itself if it holds nothing else
+ */
+export async function stashCommitForFiles(stashRef: string, files: readonly string[], gitRoot: string): Promise<string> {
+	const base = await revParse(`${stashRef}^1`, gitRoot);
+	const indexCommit = await revParse(`${stashRef}^2`, gitRoot);
+	if (!base || !indexCommit) {
+		return stashRef;
+	}
+	const untrackedCommit = await revParse(`${stashRef}^3`, gitRoot);
+
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-cl-index-'));
+	const env = { ...process.env, GIT_INDEX_FILE: path.join(tmpDir, 'index') };
+
+	const treeWithFiles = async (commit: string): Promise<string> => {
+		// Start from the base commit and take only the given files from `commit`
+		await execGit(['read-tree', base], gitRoot, { env });
+		const listing = await execGit(['ls-tree', '-r', '-z', commit, '--', ...literalPathspecs(files)], gitRoot);
+		// Each entry is "<mode> <type> <hash>\t<path>"
+		const entries = listing.split('\0').filter(Boolean).map(e => {
+			const tab = e.indexOf('\t');
+			const [mode, , hash] = e.substring(0, tab).split(' ');
+			return { mode, hash, path: e.substring(tab + 1) };
+		});
+		const present = new Set(entries.map(e => e.path));
+		const absent = files.filter(f => !present.has(f));
+		if (absent.length > 0) {
+			await execGit(['update-index', '--force-remove', '-z', '--stdin'], gitRoot, {
+				env, input: absent.map(f => f + '\0').join(''),
+			});
+		}
+		if (entries.length > 0) {
+			await execGit(['update-index', '-z', '--index-info'], gitRoot, {
+				env, input: entries.map(e => `${e.mode} ${e.hash}\t${e.path}\0`).join(''),
+			});
+		}
+		return (await execGit(['write-tree'], gitRoot, { env })).trim();
+	};
+
+	let indexTree: string;
+	let workTree: string;
+	try {
+		indexTree = await treeWithFiles(indexCommit);
+		workTree = await treeWithFiles(stashRef);
+	} finally {
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
+
+	if (indexTree === await revParse(`${indexCommit}^{tree}`, gitRoot)
+		&& workTree === await revParse(`${stashRef}^{tree}`, gitRoot)) {
+		return stashRef;
+	}
+
+	const commitTree = async (tree: string, parents: string[], message: string): Promise<string> =>
+		(await execGit(['commit-tree', tree, ...parents.flatMap(p => ['-p', p]), '-m', message], gitRoot)).trim();
+
+	const newIndex = await commitTree(indexTree, [base], 'git-cl: index of changelist');
+	const parents = [base, newIndex, ...(untrackedCommit ? [untrackedCommit] : [])];
+	return commitTree(workTree, parents, 'git-cl: changes of changelist');
+}
+
+/**
+ * Restore the staged part of stashed files after `git stash apply`, which
+ * leaves changes unstaged. `--index` cannot be used: a path-limited stash
+ * records the whole index, so it fails when other files are staged as new.
+ * Port of git-cl's clutil_restore_index_from_stash():
+ *
+ * - Files whose index differed from HEAD when stashed get their index entry
+ *   back from <stash>^2, if unchanged between <stash>^1 and HEAD. Otherwise
+ *   the staged content belongs to another base, and the file stays unstaged.
+ * - Files that were untracked when stashed are unstaged again (git-cl adds
+ *   them to the index to stash them).
+ *
+ * @returns files whose staged changes could not be restored and are now unstaged
+ */
+export async function restoreIndexFromStash(
+	stashRef: string,
+	files: readonly string[],
+	untrackedFiles: readonly string[],
+	gitRoot: string,
+): Promise<string[]> {
+	const untracked = new Set(untrackedFiles);
+	const staged = await execGit(
+		['diff', '--name-only', '-z', '--no-renames', `${stashRef}^1`, `${stashRef}^2`, '--', ...literalPathspecs(files)],
+		gitRoot,
+	);
+	const stagedFiles = staged.split('\0').filter(f => f && !untracked.has(f));
+
+	const toRestore: string[] = [];
+	const notRestored: string[] = [];
+	for (const file of stagedFiles) {
+		const before = await revParse(`${stashRef}^1:${file}`, gitRoot);
+		const now = await revParse(`HEAD:${file}`, gitRoot);
+		(before === now ? toRestore : notRestored).push(file);
+	}
+	if (toRestore.length > 0) {
+		await execGit(['reset', '--quiet', `${stashRef}^2`, '--', ...literalPathspecs(toRestore)], gitRoot);
+	}
+
+	const stillStaged = untrackedFiles.filter(f => {
+		try {
+			fs.lstatSync(path.join(gitRoot, f));
+			return true;
+		} catch {
+			return false;
+		}
+	});
+	if (stillStaged.length > 0) {
+		await execGit(['reset', '--quiet', '--', ...literalPathspecs(stillStaged)], gitRoot);
+	}
+	return notRestored;
+}
+
+/** Result of applying a stashed changelist */
+export type ApplyStashResult =
+	| { outcome: 'applied'; notRestored: string[]; indexRestoreFailed: boolean; dropFailed: boolean }
+	| { outcome: 'conflict'; output: string }
+	| { outcome: 'failed'; message: string };
+
+/**
+ * Restore a stashed changelist, including which changes were staged, as
+ * `git cl unstash` does: apply only the changelist's files from the stash,
+ * restore their index entries, then drop the stash.
+ *
+ * On conflicts the changes are in the working tree with conflict markers
+ * and the stash is kept; unstashing again would apply them twice, so the
+ * caller should restore the changelist. On failure nothing changed.
+ */
+export async function applyStashedChangelist(
+	stashRef: string,
+	files: readonly string[],
+	untrackedFiles: readonly string[],
+	gitRoot: string,
+): Promise<ApplyStashResult> {
+	let toApply: string;
+	try {
+		toApply = await stashCommitForFiles(stashRef, files, gitRoot);
+	} catch {
+		// Applying the stash as it is still restores the changelist; only
+		// staged changes of other files may come back with it
+		toApply = stashRef;
+	}
+
+	try {
+		await execGit(['stash', 'apply', toApply], gitRoot);
+	} catch (e: unknown) {
+		const output = e instanceof GitError ? e.output : String(e);
+		if (output.includes('CONFLICT')) {
+			return { outcome: 'conflict', output: output.trim() };
+		}
+		return { outcome: 'failed', message: e instanceof Error ? e.message : String(e) };
+	}
+
+	let notRestored: string[] = [];
+	let indexRestoreFailed = false;
+	try {
+		notRestored = await restoreIndexFromStash(stashRef, files, untrackedFiles, gitRoot);
+	} catch {
+		indexRestoreFailed = true;
+	}
+
+	let dropFailed = false;
+	try {
+		await execGit(['stash', 'drop', '--quiet', stashRef], gitRoot);
+	} catch {
+		dropFailed = true;
+	}
+	return { outcome: 'applied', notRestored, indexRestoreFailed, dropFailed };
 }
 
 /**

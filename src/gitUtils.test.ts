@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as childProcess from 'child_process';
 import * as path from 'path';
 import {
@@ -19,6 +19,9 @@ import {
 	gitCheckoutBranch,
 	gitBranchExists,
 	gitCheckoutExistingBranch,
+	literalPathspecs,
+	stashEntryMatches,
+	NO_PRUNE_ENV,
 } from './gitUtils';
 
 // Mock child_process.execFile
@@ -95,15 +98,12 @@ describe('getGitRoot', () => {
 // ── getGitStatus ────────────────────────────────────────────────────────────
 
 describe('getGitStatus', () => {
-	it('parses porcelain status output', async () => {
-		mockExecSuccess(
-			' M src/modified.ts\n' +
-			'?? newfile.ts\n' +
-			'A  src/added.ts\n' +
-			'D  deleted.ts\n' +
-			''
-		);
+	it('runs git status --porcelain -z and parses NUL-separated entries', async () => {
+		mockExecSuccess(' M src/modified.ts\0?? newfile.ts\0A  src/added.ts\0D  deleted.ts\0');
 		const status = await getGitStatus('/project');
+		expect(mockedExecFile).toHaveBeenCalledWith(
+			'git', ['status', '--porcelain', '-z'], expect.objectContaining({ cwd: '/project' }), expect.any(Function)
+		);
 		expect(status.get('src/modified.ts')).toBe(' M');
 		expect(status.get('newfile.ts')).toBe('??');
 		expect(status.get('src/added.ts')).toBe('A ');
@@ -111,34 +111,35 @@ describe('getGitStatus', () => {
 	});
 
 	it('parses all git status codes', async () => {
-		mockExecSuccess(
-			' M unstaged-mod.ts\n' +
-			'M  staged-mod.ts\n' +
-			'MM mixed-mod.ts\n' +
-			'A  newly-added.ts\n' +
-			'AM added-then-modified.ts\n' +
-			' D unstaged-del.ts\n' +
-			'D  staged-del.ts\n' +
-			'?? untracked.ts\n' +
-			''
-		);
+		const codes = [' M', 'M ', 'MM', 'A ', 'AM', ' D', 'D ', 'MD', ' A', ' T', 'UU', '??'];
+		mockExecSuccess(codes.map((c, i) => `${c} f${i}.ts\0`).join(''));
 		const status = await getGitStatus('/project');
-		expect(status.get('unstaged-mod.ts')).toBe(' M');
-		expect(status.get('staged-mod.ts')).toBe('M ');
-		expect(status.get('mixed-mod.ts')).toBe('MM');
-		expect(status.get('newly-added.ts')).toBe('A ');
-		expect(status.get('added-then-modified.ts')).toBe('AM');
-		expect(status.get('unstaged-del.ts')).toBe(' D');
-		expect(status.get('staged-del.ts')).toBe('D ');
-		expect(status.get('untracked.ts')).toBe('??');
-		expect(status.size).toBe(8);
+		expect([...status.entries()]).toEqual(codes.map((c, i) => [`f${i}.ts`, c]));
 	});
 
-	it('handles renamed files (extracts new path)', async () => {
-		mockExecSuccess('R  old.ts -> new.ts\n');
+	it('keeps paths with spaces, quotes and non-ASCII characters as they are', async () => {
+		mockExecSuccess(' M a b.txt\0?? ü.txt\0 M say "hi".txt\0');
+		const status = await getGitStatus('/project');
+		expect([...status.keys()]).toEqual(['a b.txt', 'ü.txt', 'say "hi".txt']);
+	});
+
+	it('records both paths of a rename: the old one as a staged deletion', async () => {
+		// -z prints the new path, then the original path in its own field
+		mockExecSuccess('R  new.ts\0old.ts\0 M other.ts\0');
 		const status = await getGitStatus('/project');
 		expect(status.get('new.ts')).toBe('R ');
-		expect(status.has('old.ts')).toBe(false);
+		expect(status.get('old.ts')).toBe('D ');
+		expect(status.get('other.ts')).toBe(' M');
+	});
+
+	it('does not record the source of a copy, and keeps a real status of the old path', async () => {
+		mockExecSuccess('C  copy.ts\0orig.ts\0 M other.ts\0');
+		const status = await getGitStatus('/project');
+		expect(status.has('orig.ts')).toBe(false);
+		expect(status.get('copy.ts')).toBe('C ');
+		mockExecSuccess('RM new.ts\0old.ts\0?? old.ts\0');
+		const renamed = await getGitStatus('/project');
+		expect(renamed.get('old.ts')).toBe('??');
 	});
 
 	it('returns empty map for clean repo', async () => {
@@ -146,11 +147,26 @@ describe('getGitStatus', () => {
 		const status = await getGitStatus('/project');
 		expect(status.size).toBe(0);
 	});
+});
 
-	it('skips short/empty lines', async () => {
-		mockExecSuccess(' M a.ts\n\n\n M b.ts\n');
-		const status = await getGitStatus('/project');
-		expect(status.size).toBe(2);
+describe('literalPathspecs', () => {
+	const saved = process.env.GIT_LITERAL_PATHSPECS;
+	afterEach(() => {
+		if (saved === undefined) {
+			delete process.env.GIT_LITERAL_PATHSPECS;
+		} else {
+			process.env.GIT_LITERAL_PATHSPECS = saved;
+		}
+	});
+
+	it('prefixes each path with :(literal)', () => {
+		delete process.env.GIT_LITERAL_PATHSPECS;
+		expect(literalPathspecs(['[ab].txt', ':x'])).toEqual([':(literal)[ab].txt', ':(literal):x']);
+	});
+
+	it('leaves paths alone when GIT_LITERAL_PATHSPECS is set, since Git then rejects the prefix', () => {
+		process.env.GIT_LITERAL_PATHSPECS = '1';
+		expect(literalPathspecs(['[ab].txt'])).toEqual(['[ab].txt']);
 	});
 });
 
@@ -162,7 +178,7 @@ describe('gitAdd', () => {
 		await gitAdd(['a.ts', 'b.ts'], '/project');
 		expect(mockedExecFile).toHaveBeenCalledWith(
 			'git',
-			['add', '--', 'a.ts', 'b.ts'],
+			['add', '--', ':(literal)a.ts', ':(literal)b.ts'],
 			expect.objectContaining({ cwd: '/project' }),
 			expect.any(Function)
 		);
@@ -187,7 +203,7 @@ describe('gitReset', () => {
 		await gitReset(['a.ts'], '/project');
 		expect(mockedExecFile).toHaveBeenCalledWith(
 			'git',
-			['reset', 'HEAD', '--', 'a.ts'],
+			['reset', '--quiet', 'HEAD', '--', ':(literal)a.ts'],
 			expect.objectContaining({ cwd: '/project' }),
 			expect.any(Function)
 		);
@@ -212,7 +228,7 @@ describe('gitCheckout', () => {
 		await gitCheckout(['a.ts'], '/project');
 		expect(mockedExecFile).toHaveBeenCalledWith(
 			'git',
-			['checkout', 'HEAD', '--', 'a.ts'],
+			['checkout', 'HEAD', '--', ':(literal)a.ts'],
 			expect.objectContaining({ cwd: '/project' }),
 			expect.any(Function)
 		);
@@ -232,21 +248,14 @@ describe('gitCheckout', () => {
 // ── gitCommit ───────────────────────────────────────────────────────────────
 
 describe('gitCommit', () => {
-	it('stages files and commits', async () => {
+	it('commits only the given paths, leaving other staged files alone, and skips a prune hook', async () => {
 		mockExecSuccess('');
 		await gitCommit(['a.ts'], 'fix bug', '/project');
-		// First call: git add
+		expect(mockedExecFile).toHaveBeenCalledTimes(1);
 		expect(mockedExecFile).toHaveBeenCalledWith(
 			'git',
-			['add', '--', 'a.ts'],
-			expect.objectContaining({ cwd: '/project' }),
-			expect.any(Function)
-		);
-		// Second call: git commit
-		expect(mockedExecFile).toHaveBeenCalledWith(
-			'git',
-			['commit', '-m', 'fix bug'],
-			expect.objectContaining({ cwd: '/project' }),
+			['commit', '-m', 'fix bug', '--', ':(literal)a.ts'],
+			expect.objectContaining({ cwd: '/project', env: expect.objectContaining({ [NO_PRUNE_ENV]: '1' }) }),
 			expect.any(Function)
 		);
 	});
@@ -273,7 +282,7 @@ describe('gitDiff', () => {
 		expect(result).toBe('diff output');
 		expect(mockedExecFile).toHaveBeenCalledWith(
 			'git',
-			['diff', '--', 'a.ts'],
+			['diff', '--', ':(literal)a.ts'],
 			expect.objectContaining({ cwd: '/project' }),
 			expect.any(Function)
 		);
@@ -284,7 +293,7 @@ describe('gitDiff', () => {
 		await gitDiff(['a.ts'], '/project', { staged: true });
 		expect(mockedExecFile).toHaveBeenCalledWith(
 			'git',
-			['diff', '--staged', '--', 'a.ts'],
+			['diff', '--staged', '--', ':(literal)a.ts'],
 			expect.objectContaining({ cwd: '/project' }),
 			expect.any(Function)
 		);
@@ -321,7 +330,7 @@ describe('gitStashPush', () => {
 		await gitStashPush('msg', '/project', ['a.ts', 'b.ts']);
 		expect(mockedExecFile).toHaveBeenCalledWith(
 			'git',
-			['stash', 'push', '-m', 'msg', '--', 'a.ts', 'b.ts'],
+			['stash', 'push', '-m', 'msg', '--', ':(literal)a.ts', ':(literal)b.ts'],
 			expect.objectContaining({ cwd: '/project' }),
 			expect.any(Function)
 		);
@@ -332,7 +341,7 @@ describe('gitStashPush', () => {
 		await gitStashPush('msg', '/project', ['a.ts'], { includeUntracked: true });
 		expect(mockedExecFile).toHaveBeenCalledWith(
 			'git',
-			['stash', 'push', '-m', 'msg', '--include-untracked', '--', 'a.ts'],
+			['stash', 'push', '-m', 'msg', '--include-untracked', '--', ':(literal)a.ts'],
 			expect.objectContaining({ cwd: '/project' }),
 			expect.any(Function)
 		);
@@ -372,15 +381,18 @@ describe('gitStashPop', () => {
 // ── gitStashList ────────────────────────────────────────────────────────────
 
 describe('gitStashList', () => {
-	it('parses stash list entries', async () => {
+	it('parses stash list entries with their commit hashes', async () => {
 		mockExecSuccess(
-			'stash@{0}: On main: git-cl-stash:feature:2026-01-01\n' +
-			'stash@{1}: On main: some other stash\n'
+			'stash@{0}\0aaa111\0On main: git-cl-stash:feature:2026-01-01\n' +
+			'stash@{1}\0bbb222\0On main: some other stash\n'
 		);
 		const entries = await gitStashList('/project');
+		expect(mockedExecFile).toHaveBeenCalledWith(
+			'git', ['stash', 'list', '--format=%gd%x00%H%x00%gs'], expect.anything(), expect.any(Function)
+		);
 		expect(entries).toEqual([
-			{ ref: 'stash@{0}', message: 'On main: git-cl-stash:feature:2026-01-01' },
-			{ ref: 'stash@{1}', message: 'On main: some other stash' },
+			{ ref: 'stash@{0}', commit: 'aaa111', message: 'On main: git-cl-stash:feature:2026-01-01' },
+			{ ref: 'stash@{1}', commit: 'bbb222', message: 'On main: some other stash' },
 		]);
 	});
 
@@ -390,10 +402,30 @@ describe('gitStashList', () => {
 		expect(entries).toEqual([]);
 	});
 
-	it('returns empty array on error', async () => {
-		mockExecError('fatal: no stash entries');
+	it('returns null on error, so a Git failure never looks like an empty stash list', async () => {
+		mockExecError('fatal: something broke');
 		const entries = await gitStashList('/project');
-		expect(entries).toEqual([]);
+		expect(entries).toBeNull();
+	});
+});
+
+describe('stashEntryMatches', () => {
+	const entry = { ref: 'stash@{0}', commit: 'abc123', message: 'On main: git-cl-stash:one:20261125_191830' };
+
+	it('matches by stash_commit when the record has one, ignoring the message', () => {
+		expect(stashEntryMatches(entry, { stash_commit: 'abc123', stash_message: 'other' }, 'one')).toBe(true);
+		// Same message from another worktree, different stash
+		expect(stashEntryMatches(entry, { stash_commit: 'def456', stash_message: 'git-cl-stash:one:20261125_191830' }, 'one')).toBe(false);
+	});
+
+	it('falls back to the full stash_message', () => {
+		expect(stashEntryMatches(entry, { stash_message: 'git-cl-stash:one:20261125_191830' }, 'one')).toBe(true);
+		expect(stashEntryMatches(entry, { stash_message: 'git-cl-stash:one:2026' }, 'one')).toBe(false);
+	});
+
+	it('falls back to the name prefix for records without either', () => {
+		expect(stashEntryMatches(entry, {}, 'one')).toBe(true);
+		expect(stashEntryMatches(entry, {}, 'on')).toBe(false);
 	});
 });
 

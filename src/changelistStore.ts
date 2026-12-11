@@ -1,5 +1,5 @@
-import * as fs from 'fs';
 import * as path from 'path';
+import { isPlainObject, isStringList, readMetadataFile, writeMetadataFile } from './metadataFile';
 
 /** JSON shape of cl.json: mapping of changelist name → file paths */
 export type ChangelistData = Record<string, string[]>;
@@ -78,8 +78,21 @@ export function sanitizeFilePath(filePath: string, gitRoot: string): string {
 	return normalized.split(path.sep).join('/');
 }
 
+/** Check changelist data the way git-cl does. Returns the first problem, or null. */
+export function checkChangelistData(data: unknown): string | null {
+	if (!isPlainObject(data)) {
+		return 'expected an object mapping changelist names to file lists';
+	}
+	for (const [name, files] of Object.entries(data)) {
+		if (!isStringList(files)) {
+			return `changelist '${name}' is not a list of file paths`;
+		}
+	}
+	return null;
+}
+
 /**
- * ChangelistStore manages .git/cl.json — the mapping of changelist names
+ * ChangelistStore manages cl.json — the mapping of changelist names
  * to arrays of relative file paths.
  *
  * Data format is compatible with the Python git-cl tool.
@@ -87,46 +100,37 @@ export function sanitizeFilePath(filePath: string, gitRoot: string): string {
 export class ChangelistStore {
 	private readonly filePath: string;
 	private data: ChangelistData = {};
+	private loaded = true;
 
-	constructor(private readonly gitRoot: string, gitCommonDir?: string) {
-		this.filePath = path.join(gitCommonDir ?? path.join(gitRoot, '.git'), 'cl.json');
+	/** @param gitDir the worktree's own git directory (`git rev-parse --git-dir`), where git-cl keeps its files */
+	constructor(private readonly gitRoot: string, gitDir?: string) {
+		this.filePath = path.join(gitDir ?? path.join(gitRoot, '.git'), 'cl.json');
 	}
 
-	/** Load changelists from disk. Returns empty data if file doesn't exist. */
+	/**
+	 * Load changelists from disk. A missing or empty file is no data.
+	 * Throws MetadataLoadError if the file cannot be used; saving is then
+	 * refused until a load succeeds, so the file is never overwritten.
+	 */
 	load(): void {
-		try {
-			const raw = fs.readFileSync(this.filePath, 'utf-8');
-			const parsed = JSON.parse(raw);
-			if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-				this.data = {};
-				return;
-			}
-			// Validate structure: every value must be string[]
-			const result: ChangelistData = {};
-			for (const [name, files] of Object.entries(parsed)) {
-				if (Array.isArray(files) && files.every(f => typeof f === 'string')) {
-					result[name] = files as string[];
-				}
-			}
-			this.data = result;
-		} catch {
-			this.data = {};
-		}
+		this.loaded = false;
+		this.data = {};
+		this.data = readMetadataFile(this.filePath, checkChangelistData) as ChangelistData;
+		this.loaded = true;
 	}
 
 	/** Save changelists to disk. Empty changelists are omitted. */
 	save(): void {
+		if (!this.loaded) {
+			throw new Error(`Refusing to overwrite ${this.filePath}: it could not be read.`);
+		}
 		const toWrite: ChangelistData = {};
 		for (const [name, files] of Object.entries(this.data)) {
 			if (files.length > 0) {
 				toWrite[name] = files;
 			}
 		}
-		const dir = path.dirname(this.filePath);
-		if (!fs.existsSync(dir)) {
-			fs.mkdirSync(dir, { recursive: true });
-		}
-		fs.writeFileSync(this.filePath, JSON.stringify(toWrite, null, 2) + '\n', 'utf-8');
+		writeMetadataFile(this.filePath, toWrite);
 	}
 
 	/** Get all changelists (including empty ones in memory). */
@@ -231,6 +235,47 @@ export class ChangelistStore {
 				this.data[name] = kept;
 			}
 		}
+	}
+
+	/**
+	 * Rename a changelist, or merge it into `target` if that exists, like
+	 * `git cl move`. A rename keeps the changelist's place in the list.
+	 * Only metadata changes; files and Git are not touched.
+	 *
+	 * @param stashedNames names of stashed changelists, which can be neither source nor target
+	 * @returns 'renamed' or 'merged'
+	 */
+	moveChangelist(source: string, target: string, stashedNames: ReadonlySet<string> = new Set()): 'renamed' | 'merged' {
+		const nameError = validateChangelistName(target);
+		if (nameError) {
+			throw new Error(nameError);
+		}
+		if (source === target) {
+			throw new Error(`Source and target are both "${source}"`);
+		}
+		if (!this.data[source]) {
+			throw new Error(stashedNames.has(source)
+				? `Changelist "${source}" is stashed; unstash it before moving it`
+				: `Changelist "${source}" not found`);
+		}
+		// An active changelist with the name of a stashed one would block unstashing it
+		if (stashedNames.has(target)) {
+			throw new Error(`Changelist "${target}" is stashed; unstash it first, or choose another name`);
+		}
+		const targetFiles = this.data[target];
+		if (!targetFiles) {
+			this.data = Object.fromEntries(
+				Object.entries(this.data).map(([name, files]) => [name === source ? target : name, files])
+			);
+			return 'renamed';
+		}
+		for (const f of this.data[source]) {
+			if (!targetFiles.includes(f)) {
+				targetFiles.push(f);
+			}
+		}
+		delete this.data[source];
+		return 'merged';
 	}
 
 	/** Delete all changelists. */

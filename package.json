@@ -83,6 +83,12 @@
         "icon": "$(diff)"
       },
       {
+        "command": "git-cl.moveChangelist",
+        "title": "Rename or Merge Changelist...",
+        "category": "git-cl",
+        "icon": "$(edit)"
+      },
+      {
         "command": "git-cl.deleteChangelist",
         "title": "Delete Changelist",
         "category": "git-cl",
@@ -212,9 +218,14 @@
           "group": "1_modification@3"
         },
         {
-          "command": "git-cl.deleteChangelist",
+          "command": "git-cl.moveChangelist",
           "when": "view == git-cl.changelists && viewItem == changelist",
           "group": "1_modification@4"
+        },
+        {
+          "command": "git-cl.deleteChangelist",
+          "when": "view == git-cl.changelists && viewItem == changelist",
+          "group": "1_modification@5"
         },
         {
           "command": "git-cl.diffChangelist",

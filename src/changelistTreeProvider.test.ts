@@ -7,6 +7,7 @@ import { ChangelistTreeDataProvider } from './changelistTreeProvider';
 const mocks = vi.hoisted(() => ({
 	executeCommand: vi.fn(),
 	getGitStatus: vi.fn(),
+	showErrorMessage: vi.fn(),
 	watchers: [] as Array<{
 		dir: string;
 		file: string;
@@ -51,17 +52,17 @@ vi.mock('vscode', () => ({
 			};
 		},
 	},
-	window: { showWarningMessage: vi.fn() },
+	window: { showWarningMessage: vi.fn(), showErrorMessage: mocks.showErrorMessage },
 	commands: { executeCommand: mocks.executeCommand },
 }));
 
 vi.mock('./gitUtils', () => ({
 	getGitStatus: mocks.getGitStatus,
+	findOrphanedStashes: vi.fn().mockResolvedValue([]),
 }));
 
 describe('ChangelistTreeDataProvider refresh', () => {
 	let tmpDir: string;
-	let commonDir: string;
 	let worktreeDir: string;
 	let provider: ChangelistTreeDataProvider;
 
@@ -70,13 +71,12 @@ describe('ChangelistTreeDataProvider refresh', () => {
 		mocks.watchers.length = 0;
 		mocks.getGitStatus.mockReset().mockResolvedValue(new Map());
 		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-cl-tree-'));
-		commonDir = path.join(tmpDir, 'common');
 		worktreeDir = path.join(tmpDir, 'worktree-git');
-		fs.mkdirSync(commonDir);
 		fs.mkdirSync(worktreeDir);
-		fs.writeFileSync(path.join(commonDir, 'cl.json'), JSON.stringify({ feature: ['file.txt'] }));
+		mocks.showErrorMessage.mockReset();
+		fs.writeFileSync(path.join(worktreeDir, 'cl.json'), JSON.stringify({ feature: ['file.txt'] }));
 		fs.writeFileSync(path.join(tmpDir, 'file.txt'), '');
-		provider = new ChangelistTreeDataProvider(tmpDir, undefined, commonDir, worktreeDir);
+		provider = new ChangelistTreeDataProvider(tmpDir, undefined, worktreeDir);
 		await provider.refresh();
 	});
 
@@ -86,25 +86,37 @@ describe('ChangelistTreeDataProvider refresh', () => {
 		fs.rmSync(tmpDir, { recursive: true, force: true });
 	});
 
-	it('watches shared data and the current worktree index and HEAD', () => {
+	it('watches the metadata, index and HEAD in the worktree\'s own git directory, like git-cl', () => {
 		expect(mocks.watchers.map(({ dir, file }) => ({ dir, file }))).toEqual([
-			{ dir: commonDir, file: 'cl.json' },
-			{ dir: commonDir, file: 'cl-stashes.json' },
+			{ dir: worktreeDir, file: 'cl.json' },
+			{ dir: worktreeDir, file: 'cl-stashes.json' },
 			{ dir: worktreeDir, file: 'index' },
 			{ dir: worktreeDir, file: 'HEAD' },
 		]);
 	});
 
+	it('shows nothing and reports a damaged metadata file once, without overwriting it', async () => {
+		const file = path.join(worktreeDir, 'cl.json');
+		fs.writeFileSync(file, '{ not json');
+		await provider.refresh();
+		await provider.refresh();
+		expect(provider.getChildren()).toEqual([]);
+		expect(mocks.showErrorMessage).toHaveBeenCalledTimes(1);
+		expect(mocks.showErrorMessage.mock.calls[0][0]).toContain('not valid JSON');
+		expect(() => provider.getChangelistStore().save()).toThrow(/Refusing to overwrite/);
+		expect(fs.readFileSync(file, 'utf-8')).toBe('{ not json');
+	});
+
 	it('reloads removed changelists on manual refresh', async () => {
 		expect(provider.getChildren()).toContainEqual({ type: 'changelist', name: 'feature' });
-		fs.writeFileSync(path.join(commonDir, 'cl.json'), '{}');
+		fs.writeFileSync(path.join(worktreeDir, 'cl.json'), '{}');
 		await provider.refresh();
 		expect(provider.getChildren()).toEqual([]);
 	});
 
 	it('groups files into folders in tree mode and flattens them in list mode', async () => {
 		const files = ['src/a/x.ts', 'src/a/y.ts', 'src/b.ts', 'root.txt'];
-		fs.writeFileSync(path.join(commonDir, 'cl.json'), JSON.stringify({ feature: files }));
+		fs.writeFileSync(path.join(worktreeDir, 'cl.json'), JSON.stringify({ feature: files }));
 		await provider.refresh();
 		const cl = { type: 'changelist' as const, name: 'feature' };
 		const file = (filePath: string) => ({ type: 'changelistFile', filePath, changelistName: 'feature' });
@@ -136,14 +148,14 @@ describe('ChangelistTreeDataProvider refresh', () => {
 	});
 
 	it.each(['change', 'create', 'delete'] as const)('reloads after a cl.json %s event', async event => {
-		fs.writeFileSync(path.join(commonDir, 'cl.json'), '{}');
+		fs.writeFileSync(path.join(worktreeDir, 'cl.json'), '{}');
 		mocks.watchers[0][event]?.();
 		await vi.advanceTimersByTimeAsync(300);
 		expect(provider.getChildren()).toEqual([]);
 	});
 
 	it.each(['index', 'HEAD'])('refreshes on current worktree %s changes', async file => {
-		fs.writeFileSync(path.join(commonDir, 'cl.json'), '{}');
+		fs.writeFileSync(path.join(worktreeDir, 'cl.json'), '{}');
 		mocks.watchers.find(watcher => watcher.file === file)?.change?.();
 		await vi.advanceTimersByTimeAsync(300);
 		expect(provider.getChildren()).toEqual([]);

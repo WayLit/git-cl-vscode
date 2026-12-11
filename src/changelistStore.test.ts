@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { ChangelistStore, findStaleEntries, validateChangelistName, sanitizeFilePath } from './changelistStore';
+import { MetadataLoadError } from './metadataFile';
 
 // ── validateChangelistName ──────────────────────────────────────────────────
 
@@ -176,29 +177,73 @@ describe('ChangelistStore', () => {
 			expect(store.getNames()).toEqual(['feature', 'bugfix']);
 		});
 
-		it('handles malformed JSON gracefully', () => {
-			fs.writeFileSync(path.join(gitDir, 'cl.json'), 'not json!');
+		it('treats an empty file as no changelists', () => {
+			fs.writeFileSync(path.join(gitDir, 'cl.json'), '  \n');
 			store.load();
 			expect(store.getAll()).toEqual({});
 		});
 
-		it('handles non-object JSON (array)', () => {
-			fs.writeFileSync(path.join(gitDir, 'cl.json'), '["a","b"]');
-			store.load();
+		// Like git-cl 1.6.4+: a damaged file stops instead of being read as empty and overwritten
+		it.each([
+			['malformed JSON', 'not json!', /not valid JSON/],
+			['an array', '["a","b"]', /expected an object/],
+			['null', 'null', /expected an object/],
+			['a non-list value', JSON.stringify({ valid: ['a.ts'], invalid: 'not-array' }), /'invalid' is not a list/],
+			['a non-string path', JSON.stringify({ mixed: [1, 'b.ts'] }), /'mixed' is not a list/],
+		])('refuses %s and never overwrites the file', (_label, content, problem) => {
+			const file = path.join(gitDir, 'cl.json');
+			fs.writeFileSync(file, content);
+			expect(() => store.load()).toThrow(MetadataLoadError);
+			expect(() => store.load()).toThrow(problem);
 			expect(store.getAll()).toEqual({});
+			store.addFiles('feature', ['src/a.ts']);
+			expect(() => store.save()).toThrow(/Refusing to overwrite/);
+			expect(fs.readFileSync(file, 'utf-8')).toBe(content);
 		});
 
-		it('handles null JSON', () => {
-			fs.writeFileSync(path.join(gitDir, 'cl.json'), 'null');
+		it('allows saving again once the file loads', () => {
+			const file = path.join(gitDir, 'cl.json');
+			fs.writeFileSync(file, 'not json!');
+			expect(() => store.load()).toThrow(MetadataLoadError);
+			fs.writeFileSync(file, '{}');
 			store.load();
-			expect(store.getAll()).toEqual({});
+			store.addFiles('feature', ['src/a.ts']);
+			store.save();
+			expect(JSON.parse(fs.readFileSync(file, 'utf-8'))).toEqual({ feature: ['src/a.ts'] });
+		});
+	});
+
+	describe('moveChangelist', () => {
+		it('renames a changelist and keeps its place in the list', () => {
+			store.addFiles('a', ['a.ts']);
+			store.addFiles('b', ['b.ts']);
+			store.addFiles('c', ['c.ts']);
+			expect(store.moveChangelist('b', 'renamed')).toBe('renamed');
+			expect(store.getNames()).toEqual(['a', 'renamed', 'c']);
+			expect(store.getFiles('renamed')).toEqual(['b.ts']);
 		});
 
-		it('filters out invalid entries (non-string-array values)', () => {
-			const data = { valid: ['a.ts'], invalid: 'not-array', mixed: [1, 'b.ts'] };
-			fs.writeFileSync(path.join(gitDir, 'cl.json'), JSON.stringify(data));
-			store.load();
-			expect(store.getAll()).toEqual({ valid: ['a.ts'] });
+		it('merges into an existing changelist and deletes the source', () => {
+			store.addFiles('src', ['a.ts', 'b.ts']);
+			store.addFiles('dst', ['c.ts']);
+			expect(store.moveChangelist('src', 'dst')).toBe('merged');
+			expect(store.getNames()).toEqual(['dst']);
+			expect(store.getFiles('dst')).toEqual(['c.ts', 'a.ts', 'b.ts']);
+		});
+
+		it('refuses stashed changelists as source or target', () => {
+			store.addFiles('active', ['a.ts']);
+			expect(() => store.moveChangelist('stashed', 'x', new Set(['stashed']))).toThrow(/stashed/);
+			expect(() => store.moveChangelist('active', 'stashed', new Set(['stashed']))).toThrow(/stashed/);
+			expect(store.getFiles('active')).toEqual(['a.ts']);
+		});
+
+		it('refuses an unknown source, the same name, or an invalid target', () => {
+			store.addFiles('a', ['a.ts']);
+			expect(() => store.moveChangelist('missing', 'x')).toThrow(/not found/);
+			expect(() => store.moveChangelist('a', 'a')).toThrow(/both/);
+			expect(() => store.moveChangelist('a', 'bad name')).toThrow();
+			expect(() => store.moveChangelist('a', 'HEAD')).toThrow(/reserved/);
 		});
 	});
 

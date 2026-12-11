@@ -3,8 +3,9 @@ import * as path from 'path';
 import * as fs from 'fs';
 import { execFile } from 'child_process';
 import { ChangelistStore, findStaleEntries } from './changelistStore';
-import { StashStore, StashMetadata } from './stashStore';
-import { getGitStatus, GitStatusMap } from './gitUtils';
+import { StashStore, StashMetadata, describeStashOrigin } from './stashStore';
+import { MetadataLoadError } from './metadataFile';
+import { findOrphanedStashes, getGitStatus, GitStatusMap } from './gitUtils';
 
 const HEAD_SCHEME = 'git-cl-head';
 
@@ -36,8 +37,7 @@ class HeadContentProvider implements vscode.TextDocumentContentProvider {
 }
 
 function formatStashLabel(name: string, meta: StashMetadata): string {
-	const date = new Date(meta.timestamp).toLocaleDateString();
-	return `${name} (stashed from ${meta.source_branch}, ${date})`;
+	return `${name} (${describeStashOrigin(meta)})`;
 }
 
 export type TreeNode =
@@ -80,17 +80,17 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 	private cachedGitStatus: GitStatusMap = new Map();
 	private cachedUnassigned: string[] = [];
 
-	private readonly gitCommonDir: string;
+	private lastLoadError: string | undefined;
 	private viewMode: ViewMode = 'list';
 	// Set by Expand/Collapse All. VS Code remembers each item's expansion by id, so the
 	// generation goes into container ids to make it apply the new state.
 	private forcedState: vscode.TreeItemCollapsibleState | undefined;
 	private generation = 0;
 
-	constructor(private readonly gitRoot: string, private readonly outputChannel?: vscode.OutputChannel, gitCommonDir?: string, private readonly gitDir: string = path.join(gitRoot, '.git')) {
-		this.gitCommonDir = gitCommonDir ?? path.join(gitRoot, '.git');
-		this.changelistStore = new ChangelistStore(gitRoot, this.gitCommonDir);
-		this.stashStore = new StashStore(gitRoot, this.gitCommonDir);
+	/** @param gitDir the worktree's own git directory (`git rev-parse --git-dir`), where git-cl keeps cl.json and cl-stashes.json */
+	constructor(private readonly gitRoot: string, private readonly outputChannel?: vscode.OutputChannel, private readonly gitDir: string = path.join(gitRoot, '.git')) {
+		this.changelistStore = new ChangelistStore(gitRoot, gitDir);
+		this.stashStore = new StashStore(gitRoot, gitDir);
 
 		// Register HEAD content provider for diffs
 		this.disposables.push(
@@ -109,8 +109,8 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 
 	private setupWatchers(): void {
 		const patterns = [
-			{ dir: this.gitCommonDir, file: 'cl.json' },
-			{ dir: this.gitCommonDir, file: 'cl-stashes.json' },
+			{ dir: this.gitDir, file: 'cl.json' },
+			{ dir: this.gitDir, file: 'cl-stashes.json' },
 			{ dir: this.gitDir, file: 'index' },
 			{ dir: this.gitDir, file: 'HEAD' },
 		];
@@ -143,8 +143,27 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 	}
 
 	async refresh(): Promise<void> {
-		this.changelistStore.load();
-		this.stashStore.load();
+		try {
+			this.changelistStore.load();
+			this.stashStore.load();
+			this.lastLoadError = undefined;
+		} catch (err) {
+			if (!(err instanceof MetadataLoadError)) {
+				throw err;
+			}
+			// Show nothing rather than half the data, and warn once per problem
+			this.cachedChangelists = {};
+			this.cachedStashData = {};
+			this.cachedUnassigned = [];
+			void vscode.commands.executeCommand('setContext', 'git-cl:hasStaleEntries', false);
+			if (this.lastLoadError !== err.message) {
+				this.lastLoadError = err.message;
+				this.outputChannel?.appendLine(`git-cl: ${err.message} ${err.hint}`);
+				void vscode.window.showErrorMessage(`git-cl: ${err.message} ${err.hint}`);
+			}
+			this._onDidChangeTreeData.fire(undefined);
+			return;
+		}
 
 		let gitStatus: GitStatusMap;
 		let gitStatusOk = true;
@@ -161,7 +180,8 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 		this.cachedStashData = this.stashStore.getAll();
 		this.cachedGitStatus = gitStatus;
 		// Without a git status every entry would look stale, so don't offer to prune
-		const hasStale = gitStatusOk && Object.keys(findStaleEntries(this.cachedChangelists, gitStatus)).length > 0;
+		const hasStale = (gitStatusOk && Object.keys(findStaleEntries(this.cachedChangelists, gitStatus)).length > 0)
+			|| (await findOrphanedStashes(this.cachedStashData, this.gitRoot)).length > 0;
 		void vscode.commands.executeCommand('setContext', 'git-cl:hasStaleEntries', hasStale);
 
 		// Compute unassigned files
