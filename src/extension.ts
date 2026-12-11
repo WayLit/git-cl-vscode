@@ -1417,6 +1417,16 @@ async function stashSingleChangelist(
 		return false;
 	}
 
+	// Unstash checks paths with sanitizeFilePath; refuse now what it would refuse then
+	for (const f of stashableFiles) {
+		try {
+			sanitizeFilePath(f, gitRoot);
+		} catch (e: unknown) {
+			vscode.window.showErrorMessage(`git-cl: Cannot stash changelist "${name}": ${e instanceof Error ? e.message : String(e)}`);
+			return false;
+		}
+	}
+
 	// Git checks each path against the index, where the old path of a staged
 	// rename no longer is, so the stash would fail (git-cl's too)
 	const renameSource = stashableFiles.find(f => isRenameSource(gitStatusMap, f));

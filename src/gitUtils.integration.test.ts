@@ -116,6 +116,17 @@ describe('gitCommit against git', () => {
 		expect(read('a.txt')).toBe('resolved\n');
 	});
 
+	it('does not commit files under a path that has become a directory', async () => {
+		startConflictedMerge();
+		const head = git('rev-parse', 'HEAD');
+		fs.rmSync(path.join(repo, 'a.txt'));
+		fs.mkdirSync(path.join(repo, 'a.txt'));
+		write('a.txt/local.json', '{}\n');
+		await expect(gitCommit(['a.txt'], 'merge', repo)).rejects.toThrow();
+		expect(git('rev-parse', 'HEAD')).toBe(head);
+		expect(git('ls-files', '--', 'a.txt/local.json')).toBe('');
+	});
+
 	it('refuses a merge commit that would take staged changes outside the changelist', async () => {
 		startConflictedMerge();
 		// Staged deletion, then recreated: status shows it as untracked too
@@ -344,6 +355,7 @@ describe('applyStashedChangelist', () => {
 		const { commit } = await stash('one', ['u1.txt', 'u2.txt'], true);
 		write('u2.txt', 'in the way\n');
 		const result = await applyStashedChangelist(commit, ['u1.txt'], ['u1.txt'], repo);
+		// Not in the way: u2.txt is filtered out of the stash's untracked files
 		expect(result).toMatchObject({ outcome: 'applied', otherFiles: ['u2.txt'], stashKept: true });
 		expect(read('u1.txt')).toBe('one\n');
 		expect(read('u2.txt')).toBe('in the way\n');
@@ -386,14 +398,14 @@ describe('applyStashedChangelist', () => {
 		}
 	});
 
-	it('reports a stash applied only in part, keeping it', async () => {
+	it('refuses, changing nothing, when a file is in the way of a stashed untracked file', async () => {
 		write('a.txt', 'mine\n');
 		write('u.txt', 'stashed\n');
 		const { commit } = await stash('one', ['a.txt', 'u.txt'], true);
 		write('u.txt', 'in the way\n');
 		const result = await applyStashedChangelist(commit, ['a.txt', 'u.txt'], ['u.txt'], repo);
-		expect(result).toMatchObject({ outcome: 'conflict', partial: expect.any(String) });
-		expect(read('a.txt')).toBe('mine\n');
+		expect(result).toMatchObject({ outcome: 'failed', message: expect.stringContaining('u.txt') });
+		expect(read('a.txt')).toBe('a\n');
 		expect(git('stash', 'list')).toContain('git-cl-stash:one:');
 	});
 

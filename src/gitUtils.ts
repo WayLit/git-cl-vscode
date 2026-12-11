@@ -262,10 +262,14 @@ export async function gitCommit(files: string[], message: string, gitRoot: strin
 				`A merge or cherry-pick is in progress, so the commit must include all changes, also outside the changelist: ${outside.slice(0, 5).join(', ')}${outside.length > 5 ? ', ...' : ''}. Finish it with git commit.`
 			);
 		}
-		// The old path of a staged rename is staged already and no longer exists
+		// The old path of a staged rename is staged already and no longer exists.
+		// update-index stages exactly these paths: unlike git add, it does not
+		// take files under a path that has become a directory.
 		const toAdd = files.filter(f => !isRenameSource(status, f));
 		if (toAdd.length > 0) {
-			await execGit(['add', '--', ...literalPathspecs(toAdd)], gitRoot);
+			await execGit(['update-index', '--add', '--remove', '-z', '--stdin'], gitRoot, {
+				input: toAdd.map(f => f + '\0').join(''),
+			});
 		}
 		await execGit(['commit', '-m', message], gitRoot, { env });
 	}
@@ -750,6 +754,25 @@ export async function applyStashedChangelist(
 	} catch {
 		// No HEAD yet, or similar: nothing can be staged against it
 	}
+
+	// Git restores untracked files only where nothing is in the way, after it
+	// has applied the tracked changes; check first, so a refusal changes nothing
+	try {
+		if (await revParse(`${toApply}^3`, gitRoot) !== undefined) {
+			const untracked = (await execGit(['ls-tree', '-r', '-z', '--name-only', `${toApply}^3`], gitRoot)).split('\0').filter(Boolean);
+			const inTheWay = untracked.filter(f => {
+				try {
+					fs.lstatSync(path.join(gitRoot, f));
+					return true;
+				} catch {
+					return false;
+				}
+			});
+			if (inTheWay.length > 0) {
+				return { outcome: 'failed', message: `These files are in the way of the stashed untracked files: ${inTheWay.join(', ')}. Move them away first.` };
+			}
+		}
+	} catch { /* the apply itself will report it */ }
 
 	const workTreeState = () => execGit(['status', '--porcelain', '-z', '--untracked-files=all'], gitRoot).catch(() => undefined);
 	const before = await workTreeState();
