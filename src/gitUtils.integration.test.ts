@@ -86,6 +86,11 @@ describe('status details git-cl relies on', () => {
 		expect(status.has('newdir/')).toBe(false);
 	});
 
+	it('keeps a staged deletion of a file still in the work tree (git rm --cached)', async () => {
+		git('rm', '-q', '--cached', 'a.txt');
+		expect((await getGitStatus(repo)).get('a.txt')).toBe('D ');
+	});
+
 	it('finds unresolved merge conflicts', async () => {
 		git('checkout', '-q', '-b', 'other');
 		write('a.txt', 'theirs\n');

@@ -149,6 +149,12 @@ export function parseGitStatus(output: string): GitStatusMap {
 				renameSources.add(origPath);
 			}
 		}
+		// A file removed from the index but kept (git rm --cached) is listed
+		// twice: as a staged deletion and as untracked. The staged change is
+		// the one that matters (git-cl, reading without untracked files, sees it)
+		if (status === '??' && result.has(filePath) && !renameSources.has(filePath)) {
+			continue;
+		}
 		result.set(filePath, status);
 		renameSources.delete(filePath); // has a status of its own
 	}
