@@ -78,6 +78,11 @@ export class GitError extends Error {
 	}
 }
 
+/** A path Git printed on a line of its own: only the line ending is removed, as a path may end in a space. */
+function outputPath(output: string): string {
+	return output.replace(/\r?\n$/, '');
+}
+
 /**
  * Mark paths as literal file names for Git, not pathspec patterns, so that
  * `[ab].txt` does not also match `a.txt` and a leading `:` is not magic.
@@ -94,7 +99,7 @@ export function literalPathspecs(paths: readonly string[]): string[] {
  */
 export async function getGitRoot(cwd: string): Promise<string> {
 	const output = await execGit(['rev-parse', '--show-toplevel'], cwd);
-	return output.trim();
+	return outputPath(output);
 }
 
 /**
@@ -104,7 +109,7 @@ export async function getGitRoot(cwd: string): Promise<string> {
  */
 export async function getGitCommonDir(cwd: string): Promise<string> {
 	const output = await execGit(['rev-parse', '--git-common-dir'], cwd);
-	const result = output.trim();
+	const result = outputPath(output);
 	// --git-common-dir may return a relative path; resolve it
 	return path.resolve(cwd, result);
 }
@@ -112,7 +117,7 @@ export async function getGitCommonDir(cwd: string): Promise<string> {
 /** Returns the absolute path to this worktree's git directory. */
 export async function getGitDir(cwd: string): Promise<string> {
 	const output = await execGit(['rev-parse', '--git-dir'], cwd);
-	return path.resolve(cwd, output.trim());
+	return path.resolve(cwd, outputPath(output));
 }
 
 /**
@@ -307,7 +312,7 @@ export async function gitCommit(files: string[], message: string, gitRoot: strin
 		// changelist holds every change, so nothing else is committed with it.
 		// The state files themselves: rev-parse would also accept a branch named MERGE_HEAD
 		const statePaths = await Promise.all(['MERGE_HEAD', 'CHERRY_PICK_HEAD'].map(async name =>
-			path.resolve(gitRoot, (await execGit(['rev-parse', '--git-path', name], gitRoot)).trim())));
+			path.resolve(gitRoot, outputPath(await execGit(['rev-parse', '--git-path', name], gitRoot)))));
 		if (!statePaths.some(p => fs.existsSync(p))) {
 			throw e;
 		}
@@ -333,7 +338,7 @@ export async function gitCommit(files: string[], message: string, gitRoot: strin
 		const toAdd = files.filter(f => !isRenameSource(status, f));
 		// If the commit fails (a hook, signing), the index is put back: it may
 		// hold a staged resolution that differs from the work tree
-		const indexFile = path.resolve(gitRoot, (await execGit(['rev-parse', '--git-path', 'index'], gitRoot)).trim());
+		const indexFile = path.resolve(gitRoot, outputPath(await execGit(['rev-parse', '--git-path', 'index'], gitRoot)));
 		const saved = `${indexFile}.git-cl-${process.pid}-${Date.now()}`;
 		fs.copyFileSync(indexFile, saved);
 		try {

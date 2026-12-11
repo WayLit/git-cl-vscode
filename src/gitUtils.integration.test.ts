@@ -22,6 +22,8 @@ import {
 	getPathsInHead,
 	isValidBranchName,
 	getStagedPaths,
+	getGitDir,
+	getGitRoot,
 } from './gitUtils';
 
 let repo: string;
@@ -128,6 +130,19 @@ describe('status details git-cl relies on', () => {
 		expect(await isValidBranchName('feature/x', repo)).toBe(true);
 		expect(await isValidBranchName('bad..name', repo)).toBe(false);
 		expect(await isValidBranchName('-x', repo)).toBe(false);
+	});
+});
+
+describe('git directories', () => {
+	it('keeps a trailing space in a worktree path', async () => {
+		const wt = path.join(repo, '..', `${path.basename(repo)}-wt `);
+		git('worktree', 'add', '-q', wt, '-b', 'wt');
+		try {
+			expect(await getGitRoot(wt)).toBe(fs.realpathSync(wt));
+			expect(fs.existsSync(path.join(await getGitDir(wt), 'HEAD'))).toBe(true);
+		} finally {
+			git('worktree', 'remove', '--force', wt);
+		}
 	});
 });
 
