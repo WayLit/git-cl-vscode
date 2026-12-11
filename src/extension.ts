@@ -1790,10 +1790,17 @@ async function unstashSingleChangelist(
  * of a case-only rename (foo.ts → Foo.ts) would otherwise find the new file.
  */
 function pathExists(gitRoot: string, file: string): boolean {
-	const full = path.join(gitRoot, file);
+	let dir = gitRoot;
 	try {
-		fs.lstatSync(full);
-		return fs.readdirSync(path.dirname(full)).includes(path.basename(full));
+		// Each component, so that a case-only rename of a directory counts too
+		for (const part of file.split('/').filter(Boolean)) {
+			if (!fs.readdirSync(dir).includes(part)) {
+				return false;
+			}
+			dir = path.join(dir, part);
+		}
+		fs.lstatSync(dir);
+		return true;
 	} catch {
 		return false;
 	}

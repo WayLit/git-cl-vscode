@@ -764,8 +764,9 @@ export async function applyStashedChangelist(
 				try {
 					fs.lstatSync(path.join(gitRoot, f));
 					return true;
-				} catch {
-					return false;
+				} catch (e: unknown) {
+					// ENOTDIR: a file where the stash needs a directory
+					return (e as NodeJS.ErrnoException).code !== 'ENOENT';
 				}
 			});
 			if (inTheWay.length > 0) {
