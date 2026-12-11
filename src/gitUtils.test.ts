@@ -566,6 +566,21 @@ describe('dropStashCommit', () => {
 		expect(calls[calls.length - 1]).toEqual(['stash', 'store', '--quiet', '-m', 'On main: unrelated', other]);
 	});
 
+	it('names the other stash if it cannot be stored back', async () => {
+		mockedExecFile.mockImplementation((_cmd, args, _opts, callback) => {
+			const a = args as string[];
+			if (a[0] === 'stash' && a[1] === 'store') {
+				(callback as Function)(new Error('lock'), '', 'cannot lock ref');
+			} else {
+				const out = a[1] === 'list' ? `stash@{1}\0${ours}\0On main: x\n`
+					: a[1] === 'drop' ? `Dropped stash@{1} (${other})\n` : 'On main: y\n';
+				(callback as Function)(null, out, '');
+			}
+			return { stdin: { end: vi.fn(), on: vi.fn() } } as any;
+		});
+		await expect(dropStashCommit(ours, '/repo')).rejects.toThrow(`git stash store ${other}`);
+	});
+
 	it('does nothing when its stash is no longer listed', async () => {
 		const calls = mockGit({ 'stash list': `stash@{0}\0${other}\0On main: x\n` });
 		expect(await dropStashCommit(ours, '/repo')).toBe(false);

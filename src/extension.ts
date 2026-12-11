@@ -1778,8 +1778,14 @@ async function unstashSingleChangelist(
 	}
 
 	// Metadata is updated: now the stash can go, unless it must be kept
-	if (result.outcome === 'applied' && !result.stashKept && !await dropStashCommit(stashEntry.commit, gitRoot)) {
-		vscode.window.showWarningMessage(`git-cl: Could not drop ${stashRef}; its changes are already restored.`);
+	if (result.outcome === 'applied' && !result.stashKept) {
+		try {
+			if (!await dropStashCommit(stashEntry.commit, gitRoot)) {
+				vscode.window.showWarningMessage(`git-cl: Could not drop ${stashRef}; its changes are already restored.`);
+			}
+		} catch (e: unknown) {
+			vscode.window.showErrorMessage(`git-cl: ${e instanceof Error ? e.message : String(e)}`);
+		}
 	}
 
 	return conflicted ? 'conflict' : 'ok';

@@ -656,8 +656,14 @@ export async function dropStashCommit(stashCommit: string, gitRoot: string): Pro
 		return true;
 	}
 	if (dropped) {
-		const subject = (await execGit(['show', '-s', '--format=%s', dropped], gitRoot)).trim();
-		await execGit(['stash', 'store', '--quiet', '-m', subject, dropped], gitRoot);
+		try {
+			const subject = (await execGit(['show', '-s', '--format=%s', dropped], gitRoot)).trim();
+			await execGit(['stash', 'store', '--quiet', '-m', subject, dropped], gitRoot);
+		} catch (e: unknown) {
+			throw new Error(
+				`Another stash (${dropped}) was dropped instead, as the stash list changed meanwhile, and could not be stored back (${e instanceof Error ? e.message : String(e)}). Restore it with: git stash store ${dropped}`
+			);
+		}
 	}
 	return false;
 }
@@ -760,14 +766,25 @@ export async function applyStashedChangelist(
 	try {
 		if (await revParse(`${toApply}^3`, gitRoot) !== undefined) {
 			const untracked = (await execGit(['ls-tree', '-r', '-z', '--name-only', `${toApply}^3`], gitRoot)).split('\0').filter(Boolean);
+			// Git applies the tracked part first: files it deletes are not in the way
+			const deleted = new Set((await execGit(['diff', '--name-only', '-z', '--no-renames', '--ignore-submodules=none',
+				'--diff-filter=D', `${toApply}^1`, toApply], gitRoot)).split('\0').filter(Boolean));
 			const inTheWay = untracked.filter(f => {
-				try {
-					fs.lstatSync(path.join(gitRoot, f));
-					return true;
-				} catch (e: unknown) {
-					// ENOTDIR: a file where the stash needs a directory
-					return (e as NodeJS.ErrnoException).code !== 'ENOENT';
+				// The path itself, or a file where it needs a directory
+				const parts = f.split('/');
+				for (let i = 1; i <= parts.length; i++) {
+					const prefix = parts.slice(0, i).join('/');
+					let stat: fs.Stats;
+					try {
+						stat = fs.lstatSync(path.join(gitRoot, prefix));
+					} catch {
+						return false;
+					}
+					if (i === parts.length || !stat.isDirectory()) {
+						return !deleted.has(prefix);
+					}
 				}
+				return false;
 			});
 			if (inTheWay.length > 0) {
 				return { outcome: 'failed', message: `These files are in the way of the stashed untracked files: ${inTheWay.join(', ')}. Move them away first.` };

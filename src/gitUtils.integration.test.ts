@@ -409,6 +409,17 @@ describe('applyStashedChangelist', () => {
 		expect(read('a.txt')).toBe('a\n');
 	});
 
+	it('restores an untracked file where the stash deletes the tracked file in its way', async () => {
+		git('rm', '-q', 'a.txt');
+		fs.mkdirSync(path.join(repo, 'a.txt'));
+		write('a.txt/child', 'new\n');
+		const { commit } = await stash('one', ['a.txt', 'a.txt/child'], true);
+		expect(read('a.txt')).toBe('a\n');
+		const result = await applyStashedChangelist(commit, ['a.txt', 'a.txt/child'], ['a.txt/child'], repo);
+		expect(result.outcome).toBe('applied');
+		expect(read('a.txt/child')).toBe('new\n');
+	});
+
 	it('refuses, changing nothing, when a file is in the way of a stashed untracked file', async () => {
 		write('a.txt', 'mine\n');
 		write('u.txt', 'stashed\n');
