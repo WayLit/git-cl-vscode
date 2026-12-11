@@ -531,6 +531,14 @@ describe('gitCheckoutExistingBranch', () => {
 	});
 });
 
+describe('stashEntryMatches with a stash stored by message alone', () => {
+	it('matches a subject that is exactly the message', () => {
+		const entry = { ref: 'stash@{0}', commit: 'c', message: 'git-cl-stash:one:t' };
+		expect(stashEntryMatches(entry, { stash_message: 'git-cl-stash:one:t' }, 'one')).toBe(true);
+		expect(stashEntryMatches(entry, { stash_message: 'git-cl-stash:one:u' }, 'one')).toBe(false);
+	});
+});
+
 describe('dropStashCommit', () => {
 	const ours = 'a'.repeat(40);
 	const other = 'b'.repeat(40);

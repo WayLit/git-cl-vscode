@@ -171,6 +171,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
 		// Records exactly as checked, so that one git-cl rewrote meanwhile is kept
 		const checked = new Map(orphaned.map(name => [name, JSON.stringify(snapshot[name])]));
+		const removed: string[] = [];
 		try {
 			// Reload: git-cl may have changed either file during the Git calls above
 			store.load();
@@ -181,6 +182,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				for (const name of orphaned) {
 					if (JSON.stringify(stashStore.getStash(name)) === checked.get(name)) {
 						stashStore.removeStash(name);
+						removed.push(name);
 					}
 				}
 				stashStore.save();
@@ -193,12 +195,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		for (const [name, files] of Object.entries(stale)) {
 			outputChannel.appendLine(`git-cl: Pruned from "${name}": ${files.join(', ')}`);
 		}
-		for (const name of orphaned) {
+		for (const name of removed) {
 			outputChannel.appendLine(`git-cl: Pruned stashed changelist "${name}": its Git stash no longer exists`);
 		}
 
 		await scmProvider.refresh();
-		vscode.window.showInformationMessage(`git-cl: Pruned ${count} stale entr${count === 1 ? 'y' : 'ies'}.`);
+		const pruned = count - orphaned.length + removed.length;
+		vscode.window.showInformationMessage(`git-cl: Pruned ${pruned} stale entr${pruned === 1 ? 'y' : 'ies'}.`);
 	});
 
 	const addToChangelistCmd = registerCommand(

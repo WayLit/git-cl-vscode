@@ -354,7 +354,8 @@ export function stashEntryMatches(entry: StashEntry, record: StashIdentity, name
 		return entry.commit === record.stash_commit;
 	}
 	if (typeof record.stash_message === 'string' && record.stash_message) {
-		return entry.message.endsWith(': ' + record.stash_message);
+		// "On <branch>: <message>", or just the message if stored with git stash store -m
+		return entry.message === record.stash_message || entry.message.endsWith(': ' + record.stash_message);
 	}
 	return entry.message.includes(`git-cl-stash:${name}:`);
 }
