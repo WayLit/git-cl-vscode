@@ -523,6 +523,18 @@ export async function restoreIndexFromStash(
 	return notRestored;
 }
 
+/** Whether a stash changes any of the given paths: in the work tree, the index or as untracked files. */
+async function stashTouchesFiles(stashCommit: string, files: readonly string[], gitRoot: string): Promise<boolean> {
+	const spec = ['--', ...literalPathspecs(files)];
+	const changed = async (args: string[]) => (await execGit([...args, ...spec], gitRoot)).length > 0;
+	if (await changed(['diff', '--name-only', '-z', '--no-renames', `${stashCommit}^1`, stashCommit])
+		|| await changed(['diff', '--name-only', '-z', '--no-renames', `${stashCommit}^1`, `${stashCommit}^2`])) {
+		return true;
+	}
+	return await revParse(`${stashCommit}^3`, gitRoot) !== undefined
+		&& await changed(['ls-tree', '-r', '-z', '--name-only', `${stashCommit}^3`]);
+}
+
 /**
  * Drop the stash with the given commit, if it is still in the stash list.
  * Returns false if it is not there or cannot be dropped.
@@ -608,6 +620,14 @@ export async function applyStashedChangelist(
 	// Only paths of the changelist are ever unstaged
 	const inFiles = new Set(files);
 	untrackedFiles = untrackedFiles.filter(f => inFiles.has(f));
+	// A stash of other paths (e.g. another worktree's) would apply as nothing and then be dropped
+	try {
+		if (!await stashTouchesFiles(stashCommit, files, gitRoot)) {
+			return { outcome: 'failed', message: 'The stash holds no changes to the changelist\'s files.' };
+		}
+	} catch (e: unknown) {
+		return { outcome: 'failed', message: e instanceof Error ? e.message : String(e) };
+	}
 	let toApply: string;
 	let unfiltered = false;
 	try {

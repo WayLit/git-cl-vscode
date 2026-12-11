@@ -301,6 +301,14 @@ describe('applyStashedChangelist', () => {
 		expect(await findStashEntryUnambiguous({ stash_commit: second.commit }, 'one', repo)).toMatchObject({ commit: second.commit });
 	});
 
+	it('refuses, keeping it, a stash with no changes to the given files', async () => {
+		write('a.txt', 'mine\n');
+		const { commit } = await stash('one', ['a.txt']);
+		const result = await applyStashedChangelist(commit, ['b.txt'], [], repo);
+		expect(result.outcome).toBe('failed');
+		expect(git('stash', 'list')).toContain('git-cl-stash:one:');
+	});
+
 	it('leaves the stash for the caller to drop with drop: false', async () => {
 		write('a.txt', 'mine\n');
 		const { commit } = await stash('one', ['a.txt']);

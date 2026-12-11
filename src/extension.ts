@@ -558,12 +558,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			// Only the changelist's paths are committed, so a staged rename with
 			// one side elsewhere would be committed as just an addition or deletion
 			const split = findSplitRenames(trackedFiles, gitStatusMap);
+			const oldPathsAdded: string[] = [];
 			if (split.length > 0) {
 				const shown = split.slice(0, 3).map(({ present, missing }) => `${present} ↔ ${missing}`).join(', ');
 				// An old path recreated in the work tree would be committed with
 				// its new contents rather than as the staged deletion
-				const recreated = split.some(({ missing, missingIsOld }) =>
-					missingIsOld && fs.existsSync(path.join(gitRoot, missing)));
+				const recreated = split.some(({ missing, missingIsOld }) => missingIsOld && pathExists(gitRoot, missing));
 				const answer = await vscode.window.showWarningMessage(
 					`${split.length} staged rename(s) have only one side in changelist "${name}": ${shown}${split.length > 3 ? ', ...' : ''}. Committing only one side commits just the addition or the deletion.`,
 					{ modal: true },
@@ -572,6 +572,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				);
 				if (answer === 'Include Both Sides') {
 					trackedFiles.push(...split.map(({ missing }) => missing));
+					oldPathsAdded.push(...split.filter(r => r.missingIsOld).map(r => r.missing));
 				} else if (answer !== 'Commit Anyway') {
 					return;
 				}
@@ -592,6 +593,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				return;
 			}
 			const message = input.trim();
+
+			// Checked again: the old path may have been recreated while the prompt was open
+			const recreatedNow = oldPathsAdded.find(p => pathExists(gitRoot, p));
+			if (recreatedNow !== undefined) {
+				vscode.window.showErrorMessage(
+					`git-cl: "${recreatedNow}" was recreated, so committing it would not commit the rename's deletion. Nothing was committed.`
+				);
+				return;
+			}
 
 			try {
 				await gitCommit(trackedFiles, message, gitRoot);
@@ -1711,6 +1721,10 @@ async function unstashSingleChangelist(
 	try {
 		stashStore.load();
 		store.load();
+		// Replaced meanwhile (by git-cl or another window): the new record belongs to another stash
+		if (JSON.stringify(stashStore.getStash(name)) !== JSON.stringify(metadata)) {
+			throw new Error('its stash record was replaced meanwhile');
+		}
 		stashStore.removeStash(name);
 		store.addFiles(name, [...metadata.files], stashStore, { validateName: false });
 	} catch (e: unknown) {
@@ -1746,6 +1760,16 @@ async function unstashSingleChangelist(
 	}
 
 	return conflicted ? 'conflict' : 'ok';
+}
+
+/** Whether a path exists in the work tree, a dangling symlink included. */
+function pathExists(gitRoot: string, file: string): boolean {
+	try {
+		fs.lstatSync(path.join(gitRoot, file));
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 // ANSI color codes for output channel formatting
