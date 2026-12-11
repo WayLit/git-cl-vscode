@@ -149,12 +149,6 @@ export function parseGitStatus(output: string): GitStatusMap {
 				renameSources.add(origPath);
 			}
 		}
-		// A file removed from the index but kept (git rm --cached) is listed
-		// twice: as a staged deletion and as untracked. The staged change is
-		// the one that matters (git-cl, reading without untracked files, sees it)
-		if (status === '??' && result.has(filePath) && !renameSources.has(filePath)) {
-			continue;
-		}
 		result.set(filePath, status);
 		renameSources.delete(filePath); // has a status of its own
 	}
@@ -205,6 +199,22 @@ export function isRenameSource(status: ReadonlyMap<string, string>, filePath: st
  */
 export async function getGitStatus(gitRoot: string): Promise<GitStatusMap> {
 	return parseGitStatus(await execGit(['status', '--porcelain', '-z', '--untracked-files=all'], gitRoot));
+}
+
+/**
+ * Paths with staged changes (index differs from HEAD, or any entry before the
+ * first commit). Unlike the status map, this also has a path that `git rm
+ * --cached` removed from the index but left in the work tree, which the
+ * status map lists as untracked.
+ */
+export async function getStagedPaths(gitRoot: string): Promise<Set<string>> {
+	let output: string;
+	try {
+		output = await execGit(['diff', '--cached', '--name-only', '-z', '--no-renames', '--ignore-submodules=none'], gitRoot);
+	} catch {
+		output = await execGit(['ls-files', '-z'], gitRoot); // no HEAD yet
+	}
+	return new Set(output.split('\0').filter(Boolean));
 }
 
 /** Unmerged status codes, as git-status(1) lists them. */
@@ -299,6 +309,11 @@ export async function gitCommit(files: string[], message: string, gitRoot: strin
 			path.resolve(gitRoot, (await execGit(['rev-parse', '--git-path', name], gitRoot)).trim())));
 		if (!statePaths.some(p => fs.existsSync(p))) {
 			throw e;
+		}
+		// Conflicts may have appeared since the caller checked (while its prompt
+		// was open); update-index would mark them resolved, markers and all
+		if (await hasUnmergedEntries(gitRoot)) {
+			throw new Error('Merge conflicts are unresolved. Resolve them first.');
 		}
 		// Only staged content goes into a whole-index commit: check the index itself
 		// (git status may show a staged deletion as untracked when the file is back)

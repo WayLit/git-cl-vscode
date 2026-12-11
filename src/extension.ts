@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
-import { getGitRoot, getGitDir, getGitCommonDir, getGitStatus, gitAdd, gitReset, gitCommit, gitCheckout, gitStashPush, getCurrentBranch, gitCheckoutBranch, gitBranchExists, gitCheckoutExistingBranch, findStashEntry, findStashEntryUnambiguous, findOrphanedStashes, applyStashedChangelist, dropStashCommit, isRenameSource, findSplitRenames, findMergeConflicts, getPathsInHead, isValidBranchName } from './gitUtils';
+import { getGitRoot, getGitDir, getGitCommonDir, getGitStatus, gitAdd, gitReset, gitCommit, gitCheckout, gitStashPush, getCurrentBranch, gitCheckoutBranch, gitBranchExists, gitCheckoutExistingBranch, findStashEntry, findStashEntryUnambiguous, findOrphanedStashes, applyStashedChangelist, dropStashCommit, isRenameSource, findSplitRenames, findMergeConflicts, getPathsInHead, isValidBranchName, getStagedPaths } from './gitUtils';
 import { ChangelistTreeDataProvider, TreeNode, ViewMode } from './changelistTreeProvider';
 import { findStaleEntries, realDirChecker, sanitizeFilePath, validateChangelistName } from './changelistStore';
 import { FileCategories, StashMetadata, describeStashOrigin } from './stashStore';
@@ -1036,9 +1036,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
 			// Check for unassigned uncommitted changes. Untracked files are not
 			// touched by a branch switch: they stay and come along, as in git-cl.
+			// Staged paths are read separately: a file git rm --cached removed from
+			// the index is untracked in the status map, but its deletion is staged.
+			let stagedPaths: Set<string>;
+			try {
+				stagedPaths = await getStagedPaths(gitRoot);
+			} catch {
+				vscode.window.showErrorMessage('git-cl: Failed to read git status.');
+				return;
+			}
 			const unassigned: string[] = [];
-			for (const [filePath, status] of gitStatusMap) {
-				if (status !== '??' && !assignedFiles.has(filePath) && !stashedFiles.has(filePath) && !isRenameSource(gitStatusMap, filePath)) {
+			const changed = new Set([...[...gitStatusMap].filter(([, status]) => status !== '??').map(([p]) => p), ...stagedPaths]);
+			for (const filePath of changed) {
+				if (!assignedFiles.has(filePath) && !stashedFiles.has(filePath) && !isRenameSource(gitStatusMap, filePath)) {
 					unassigned.push(filePath);
 				}
 			}
@@ -1059,7 +1069,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			const active = store.getNames().filter(n => store.getFiles(n).length > 0);
 			if (active.length > 1) {
 				const staged = active.flatMap(n => store.getFiles(n)
-					.filter(f => { const st = gitStatusMap.get(f); return st !== undefined && st[0] !== ' ' && st[0] !== '?'; })
+					.filter(f => stagedPaths.has(f))
 					.map(f => `${f} (${n})`));
 				if (staged.length > 0) {
 					vscode.window.showErrorMessage(

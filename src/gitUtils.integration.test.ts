@@ -21,6 +21,7 @@ import {
 	findMergeConflicts,
 	getPathsInHead,
 	isValidBranchName,
+	getStagedPaths,
 } from './gitUtils';
 
 let repo: string;
@@ -86,9 +87,11 @@ describe('status details git-cl relies on', () => {
 		expect(status.has('newdir/')).toBe(false);
 	});
 
-	it('keeps a staged deletion of a file still in the work tree (git rm --cached)', async () => {
+	it('lists a staged deletion of a file still in the work tree (git rm --cached) as staged', async () => {
 		git('rm', '-q', '--cached', 'a.txt');
-		expect((await getGitStatus(repo)).get('a.txt')).toBe('D ');
+		// The status map has it as untracked, as git-cl's does, so Commit leaves it out
+		expect((await getGitStatus(repo)).get('a.txt')).toBe('??');
+		expect([...await getStagedPaths(repo)]).toEqual(['a.txt']);
 	});
 
 	it('finds unresolved merge conflicts', async () => {
@@ -141,7 +144,8 @@ describe('gitCommit against git', () => {
 		expect((await getGitStatus(repo)).get('b.txt')).toBe('M ');
 	});
 
-	function startConflictedMerge(): void {
+	/** A merge whose conflict in a.txt is edited, and with markResolved also marked resolved (git add). */
+	function startConflictedMerge(markResolved = true): void {
 		git('checkout', '-q', '-b', 'other');
 		write('a.txt', 'other\n');
 		git('commit', '-q', '-am', 'other');
@@ -150,7 +154,18 @@ describe('gitCommit against git', () => {
 		git('commit', '-q', '-am', 'main');
 		try { git('merge', '-q', 'other'); } catch { /* conflict expected */ }
 		write('a.txt', 'resolved\n');
+		if (markResolved) {
+			git('add', 'a.txt');
+		}
 	}
+
+	it('refuses a merge commit while the changelist\'s file is still unmerged', async () => {
+		startConflictedMerge(false);
+		const head = git('rev-parse', 'HEAD');
+		await expect(gitCommit(['a.txt'], 'merge', repo)).rejects.toThrow('unresolved');
+		expect(git('rev-parse', 'HEAD')).toBe(head);
+		expect(git('ls-files', '-u')).not.toBe('');
+	});
 
 	it('completes a resolved merge when the changelist holds every change', async () => {
 		startConflictedMerge();
@@ -165,8 +180,10 @@ describe('gitCommit against git', () => {
 		fs.rmSync(path.join(repo, 'a.txt'));
 		fs.mkdirSync(path.join(repo, 'a.txt'));
 		write('a.txt/local.json', '{}\n');
-		await expect(gitCommit(['a.txt'], 'merge', repo)).rejects.toThrow();
-		expect(git('rev-parse', 'HEAD')).toBe(head);
+		// The file a.txt is gone, so its deletion is committed, but not what is under the directory
+		await gitCommit(['a.txt'], 'merge', repo);
+		expect(git('rev-parse', 'HEAD^1')).toBe(head);
+		expect(git('ls-tree', '-r', '--name-only', 'HEAD')).toBe('b.txt\n');
 		expect(git('ls-files', '--', 'a.txt/local.json')).toBe('');
 	});
 
