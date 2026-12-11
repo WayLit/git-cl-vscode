@@ -174,9 +174,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		const removed: string[] = [];
 		try {
 			// Reload: git-cl may have changed either file during the Git calls above
-			store.load();
-			store.prune(stale);
-			store.save();
+			// Only when there is something to prune: saving drops empty changelists
+			if (Object.keys(stale).length > 0) {
+				store.load();
+				store.prune(stale);
+				store.save();
+			}
 			if (orphaned.length > 0) {
 				stashStore.load();
 				for (const name of orphaned) {
