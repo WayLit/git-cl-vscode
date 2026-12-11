@@ -330,6 +330,19 @@ export async function findStashEntry(record: StashIdentity, name: string, gitRoo
 	return entries.find(e => stashEntryMatches(e, record, name));
 }
 
+/**
+ * Like findStashEntry, but for a record identified only by the name prefix
+ * (no `stash_commit` or `stash_message`), 'ambiguous' if several stashes
+ * match: a changelist of the same name may have been stashed in another
+ * worktree, and taking the newest could apply and drop that one.
+ */
+export async function findStashEntryUnambiguous(record: StashIdentity, name: string, gitRoot: string): Promise<StashEntry | 'ambiguous' | undefined> {
+	const entries = (await gitStashList(gitRoot) ?? []).filter(e => stashEntryMatches(e, record, name));
+	const byPrefixOnly = !(typeof record.stash_commit === 'string' && record.stash_commit)
+		&& !(typeof record.stash_message === 'string' && record.stash_message);
+	return byPrefixOnly && entries.length > 1 ? 'ambiguous' : entries[0];
+}
+
 /** Find the current reference (e.g. "stash@{2}") of a stash record's stash. */
 export async function findStashRef(record: StashIdentity, name: string, gitRoot: string): Promise<string | undefined> {
 	return (await findStashEntry(record, name, gitRoot))?.ref;

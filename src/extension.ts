@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
-import { getGitRoot, getGitDir, getGitCommonDir, getGitStatus, gitAdd, gitReset, gitCommit, gitCheckout, gitStashPush, getCurrentBranch, gitCheckoutBranch, gitBranchExists, gitCheckoutExistingBranch, findStashEntry, findOrphanedStashes, applyStashedChangelist, dropStashCommit, isRenameSource, findSplitRenames } from './gitUtils';
+import { getGitRoot, getGitDir, getGitCommonDir, getGitStatus, gitAdd, gitReset, gitCommit, gitCheckout, gitStashPush, getCurrentBranch, gitCheckoutBranch, gitBranchExists, gitCheckoutExistingBranch, findStashEntry, findStashEntryUnambiguous, findOrphanedStashes, applyStashedChangelist, dropStashCommit, isRenameSource, findSplitRenames } from './gitUtils';
 import { ChangelistTreeDataProvider, TreeNode, ViewMode } from './changelistTreeProvider';
 import { findStaleEntries, sanitizeFilePath, validateChangelistName } from './changelistStore';
 import { FileCategories, StashMetadata, describeStashOrigin } from './stashStore';
@@ -1634,7 +1634,13 @@ async function unstashSingleChangelist(
 	store.load();
 
 	// Find the stash: by its commit hash, else by its message
-	const stashEntry = await findStashEntry(metadata, name, gitRoot);
+	const stashEntry = await findStashEntryUnambiguous(metadata, name, gitRoot);
+	if (stashEntry === 'ambiguous') {
+		vscode.window.showErrorMessage(
+			`git-cl: Several git stashes match changelist "${name}", and its record does not say which is its own (it predates stash_commit). Apply the right one with git stash apply, then use "Prune Changelists" to remove the record.`
+		);
+		return 'failed';
+	}
 	if (!stashEntry) {
 		vscode.window.showErrorMessage(
 			`git-cl: Could not find git stash for changelist "${name}". The stash may have been popped or dropped outside git-cl; "Prune Changelists" removes the record.`

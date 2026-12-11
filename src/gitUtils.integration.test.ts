@@ -10,6 +10,7 @@ import * as os from 'os';
 import * as path from 'path';
 import {
 	applyStashedChangelist,
+	findStashEntryUnambiguous,
 	dropStashCommit,
 	findOrphanedStashes,
 	findStashRef,
@@ -215,8 +216,9 @@ describe('applyStashedChangelist', () => {
 		write('a.txt', 'staged\n');
 		git('add', 'a.txt');
 		const { commit } = await stash('one', ['a.txt']);
+		// Both: the index bit works without core.filemode, the file bit keeps the work tree in step
 		fs.chmodSync(path.join(repo, 'a.txt'), 0o755);
-		git('add', 'a.txt');
+		git('update-index', '--chmod=+x', 'a.txt');
 		git('commit', '-q', '-m', 'make executable');
 
 		const result = await applyStashedChangelist(commit, ['a.txt'], [], repo);
@@ -284,6 +286,17 @@ describe('applyStashedChangelist', () => {
 		expect(fs.existsSync(path.join(repo, 'dir/gone.txt'))).toBe(false);
 		expect(read('dir/kept.txt')).toBe('changed\n');
 		expect(read('a.txt')).toBe('a\n');
+	});
+
+	it('reports several stashes matching a legacy record by prefix as ambiguous', async () => {
+		write('a.txt', 'one\n');
+		const first = await stash('one', ['a.txt']);
+		expect(await findStashEntryUnambiguous({}, 'one', repo)).toMatchObject({ commit: first.commit });
+		write('a.txt', 'two\n');
+		const second = await stash('one', ['a.txt']);
+		expect(await findStashEntryUnambiguous({}, 'one', repo)).toBe('ambiguous');
+		expect(await findStashEntryUnambiguous({ stash_commit: first.commit }, 'one', repo)).toMatchObject({ commit: first.commit });
+		expect(await findStashEntryUnambiguous({ stash_message: second.message }, 'one', repo)).toMatchObject({ commit: second.commit });
 	});
 
 	it('leaves the stash for the caller to drop with drop: false', async () => {
