@@ -1,9 +1,9 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
-import { getGitRoot, getGitDir, getGitCommonDir, getGitStatus, gitAdd, gitReset, gitCommit, gitCheckout, gitStashPush, getCurrentBranch, gitCheckoutBranch, gitBranchExists, gitCheckoutExistingBranch, findStashEntry, findOrphanedStashes, applyStashedChangelist, isRenameSource, findSplitRenames } from './gitUtils';
+import { getGitRoot, getGitDir, getGitCommonDir, getGitStatus, gitAdd, gitReset, gitCommit, gitCheckout, gitStashPush, getCurrentBranch, gitCheckoutBranch, gitBranchExists, gitCheckoutExistingBranch, findStashEntry, findOrphanedStashes, applyStashedChangelist, dropStashCommit, isRenameSource, findSplitRenames } from './gitUtils';
 import { ChangelistTreeDataProvider, TreeNode, ViewMode } from './changelistTreeProvider';
-import { findStaleEntries, validateChangelistName } from './changelistStore';
+import { findStaleEntries, sanitizeFilePath, validateChangelistName } from './changelistStore';
 import { FileCategories, StashMetadata, describeStashOrigin } from './stashStore';
 import { MetadataLoadError } from './metadataFile';
 
@@ -159,7 +159,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		const stale = findStaleEntries(store.getAll(), gitStatusMap);
 		// Stash records whose Git stash was popped or dropped outside git-cl,
 		// as `git cl prune` removes them; each counts as one stale entry
-		const orphaned = await findOrphanedStashes(stashStore.getAll(), gitRoot);
+		const snapshot = { ...stashStore.getAll() };
+		const orphaned = await findOrphanedStashes(snapshot, gitRoot);
 		const count = Object.values(stale).reduce((n, files) => n + files.length, 0) + orphaned.length;
 		if (count === 0) {
 			vscode.window.showInformationMessage('git-cl: Nothing to prune.');
@@ -168,7 +169,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		}
 
 		// Records exactly as checked, so that one git-cl rewrote meanwhile is kept
-		const checked = new Map(orphaned.map(name => [name, JSON.stringify(stashStore.getStash(name))]));
+		const checked = new Map(orphaned.map(name => [name, JSON.stringify(snapshot[name])]));
 		try {
 			// Reload: git-cl may have changed either file during the Git calls above
 			store.load();
@@ -1545,9 +1546,10 @@ async function unstashSingleChangelist(
 		return 'failed';
 	}
 	// Checked before anything changes: the changelist could not be restored afterwards
-	const nameError = validateChangelistName(name);
-	if (nameError) {
-		vscode.window.showErrorMessage(`git-cl: Cannot unstash "${name}": ${nameError}.`);
+	try {
+		metadata.files.forEach(f => sanitizeFilePath(f, gitRoot));
+	} catch (e: unknown) {
+		vscode.window.showErrorMessage(`git-cl: Cannot unstash "${name}": ${e instanceof Error ? e.message : String(e)}`);
 		return 'failed';
 	}
 
@@ -1625,7 +1627,8 @@ async function unstashSingleChangelist(
 	// Apply only this changelist's files, restore what was staged, then drop the stash
 	const untrackedFiles = metadata.file_categories?.untracked ?? [];
 	const stashRef = stashEntry.ref;
-	const result = await applyStashedChangelist(stashEntry.commit, metadata.files, untrackedFiles, gitRoot);
+	// The stash is dropped only once the metadata is updated (below)
+	const result = await applyStashedChangelist(stashEntry.commit, metadata.files, untrackedFiles, gitRoot, { drop: false });
 	if (result.outcome === 'failed') {
 		vscode.window.showErrorMessage(`git-cl: Failed to unstash changelist "${name}": ${result.message}`);
 		return 'failed';
@@ -1653,36 +1656,46 @@ async function unstashSingleChangelist(
 				`git-cl: Could not limit the stash to the files of "${name}", so it was applied whole; staged changes of files in other changelists may have come back.`
 			);
 		}
-		if (result.dropFailed) {
-			vscode.window.showWarningMessage(`git-cl: Could not drop ${stashRef}; its changes are already restored.`);
-		}
 	}
 
-	// Remove from stash store first (so addFiles won't reject stashed file conflicts)
+	// Move the changelist from cl-stashes.json back to cl.json. Both are
+	// reloaded, as git-cl may have changed them meanwhile. The record is
+	// removed first, so that addFiles does not see its files as stashed.
 	try {
+		stashStore.load();
+		store.load();
 		stashStore.removeStash(name);
+		store.addFiles(name, [...metadata.files], stashStore, { validateName: false });
+	} catch (e: unknown) {
+		const msg = e instanceof Error ? e.message : String(e);
+		vscode.window.showErrorMessage(
+			`git-cl: Your changes for "${name}" are back, but the changelist could not be restored (${msg}). The stash is kept as ${stashRef}.`
+		);
+		return 'failed';
+	}
+	try {
 		stashStore.save();
 	} catch (e: unknown) {
 		const msg = e instanceof Error ? e.message : String(e);
-		vscode.window.showErrorMessage(`git-cl: Failed to update stash metadata: ${msg}`);
+		vscode.window.showErrorMessage(`git-cl: Your changes for "${name}" are back, but stash metadata could not be updated (${msg}). The stash is kept as ${stashRef}.`);
 		return 'failed';
 	}
-
-	// Restore changelist to cl.json (reloaded: it may have changed meanwhile)
-	store.load();
-
 	try {
-		store.addFiles(name, metadata.files, stashStore);
 		store.save();
 	} catch (e: unknown) {
-		// Rollback: restore stash metadata
+		// Rollback: put the stash record back; the Git stash is still there
 		try {
 			stashStore.setStash(name, metadata);
 			stashStore.save();
 		} catch { /* best effort */ }
 		const msg = e instanceof Error ? e.message : String(e);
-		vscode.window.showErrorMessage(`git-cl: Failed to restore changelist data: ${msg}`);
+		vscode.window.showErrorMessage(`git-cl: Your changes for "${name}" are back, but the changelist could not be saved (${msg}). The stash is kept as ${stashRef}.`);
 		return 'failed';
+	}
+
+	// Metadata is updated: now the stash can go, unless it must be kept
+	if (result.outcome === 'applied' && !result.stashKept && !await dropStashCommit(stashEntry.commit, gitRoot)) {
+		vscode.window.showWarningMessage(`git-cl: Could not drop ${stashRef}; its changes are already restored.`);
 	}
 
 	return conflicted ? 'conflict' : 'ok';

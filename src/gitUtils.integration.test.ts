@@ -10,6 +10,7 @@ import * as os from 'os';
 import * as path from 'path';
 import {
 	applyStashedChangelist,
+	dropStashCommit,
 	findOrphanedStashes,
 	findStashRef,
 	getGitStatus,
@@ -248,6 +249,17 @@ describe('applyStashedChangelist', () => {
 		const result = await applyStashedChangelist(commit, ['a.txt'], [], repo);
 		expect(result.outcome).toBe('failed');
 		expect(git('stash', 'list')).toContain('git-cl-stash:one:');
+	});
+
+	it('leaves the stash for the caller to drop with drop: false', async () => {
+		write('a.txt', 'mine\n');
+		const { commit } = await stash('one', ['a.txt']);
+		const result = await applyStashedChangelist(commit, ['a.txt'], [], repo, { drop: false });
+		expect(result).toMatchObject({ outcome: 'applied', dropFailed: false });
+		expect(git('stash', 'list')).toContain('git-cl-stash:one:');
+		expect(await dropStashCommit(commit, repo)).toBe(true);
+		expect(git('stash', 'list')).toBe('');
+		expect(await dropStashCommit(commit, repo)).toBe(false);
 	});
 
 	it('drops its own stash even after another stash was pushed on top', async () => {

@@ -161,8 +161,14 @@ export class ChangelistStore {
 	 *
 	 * @param stashStore - optional StashStore to check for stash conflicts
 	 */
-	addFiles(name: string, files: string[], stashStore?: { getStashedFiles(): Set<string> }): void {
-		const nameError = validateChangelistName(name);
+	addFiles(
+		name: string,
+		files: string[],
+		stashStore?: { getStashedFiles(): Set<string> },
+		{ validateName = true }: { validateName?: boolean } = {},
+	): void {
+		// Unstash restores a name the metadata already holds, which may predate today's rules
+		const nameError = validateName ? validateChangelistName(name) : null;
 		if (nameError) {
 			throw new Error(nameError);
 		}

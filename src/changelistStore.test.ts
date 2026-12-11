@@ -214,6 +214,14 @@ describe('ChangelistStore', () => {
 		});
 	});
 
+	describe('addFiles without name validation', () => {
+		it('restores a changelist whose name older versions accepted', () => {
+			expect(() => store.addFiles('index', ['a.ts'])).toThrow(/reserved/);
+			store.addFiles('index', ['a.ts'], undefined, { validateName: false });
+			expect(store.getFiles('index')).toEqual(['a.ts']);
+		});
+	});
+
 	describe('findStaleEntries with unusual names', () => {
 		it('reports stale entries of a changelist named __proto__', () => {
 			const lists = JSON.parse('{"__proto__": ["clean.ts"]}');

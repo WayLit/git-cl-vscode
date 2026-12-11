@@ -503,6 +503,23 @@ export async function restoreIndexFromStash(
 	return notRestored;
 }
 
+/**
+ * Drop the stash with the given commit, if it is still in the stash list.
+ * Returns false if it is not there or cannot be dropped.
+ */
+export async function dropStashCommit(stashCommit: string, gitRoot: string): Promise<boolean> {
+	try {
+		const entry = (await gitStashList(gitRoot))?.find(e => e.commit === stashCommit);
+		if (!entry) {
+			return false;
+		}
+		await execGit(['stash', 'drop', '--quiet', entry.ref], gitRoot);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 async function hasUnmergedEntries(gitRoot: string): Promise<boolean> {
 	try {
 		return (await execGit(['ls-files', '--unmerged', '-z'], gitRoot)).length > 0;
@@ -548,6 +565,7 @@ export async function applyStashedChangelist(
 	files: readonly string[],
 	untrackedFiles: readonly string[],
 	gitRoot: string,
+	{ drop = true }: { drop?: boolean } = {},
 ): Promise<ApplyStashResult> {
 	let toApply: string;
 	let unfiltered = false;
@@ -595,18 +613,7 @@ export async function applyStashedChangelist(
 	// Keep the stash if its staged version of a file was not restored: edits
 	// that were only staged (and changed again in the working tree) are only there
 	const stashKept = notRestored.length > 0 || indexRestoreFailed;
-	let dropFailed = false;
-	if (!stashKept) {
-		try {
-			const entry = (await gitStashList(gitRoot))?.find(e => e.commit === stashCommit);
-			if (!entry) {
-				throw new Error('stash no longer listed');
-			}
-			await execGit(['stash', 'drop', '--quiet', entry.ref], gitRoot);
-		} catch {
-			dropFailed = true;
-		}
-	}
+	const dropFailed = drop && !stashKept && !await dropStashCommit(stashCommit, gitRoot);
 	return { outcome: 'applied', notRestored, indexRestoreFailed, unfiltered, stashKept, dropFailed };
 }
 
