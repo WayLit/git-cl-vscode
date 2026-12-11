@@ -252,7 +252,7 @@ export async function gitCommit(files: string[], message: string, gitRoot: strin
 		// Only staged content goes into a whole-index commit: check the index itself
 		// (git status may show a staged deletion as untracked when the file is back)
 		const status = await getGitStatus(gitRoot);
-		const staged = (await execGit(['diff', '--cached', '--name-only', '-z', '--no-renames'], gitRoot)).split('\0').filter(Boolean);
+		const staged = (await execGit(['diff', '--cached', '--name-only', '-z', '--no-renames', '--ignore-submodules=none'], gitRoot)).split('\0').filter(Boolean);
 		const inFiles = new Set(files);
 		const outside = staged.filter(p => !inFiles.has(p));
 		if (outside.length > 0) {
@@ -536,7 +536,7 @@ export async function restoreIndexFromStash(
 ): Promise<string[]> {
 	const untracked = new Set(untrackedFiles);
 	const staged = await execGit(
-		['diff', '--name-only', '-z', '--no-renames', `${stashRef}^1`, `${stashRef}^2`, '--', ...literalPathspecs(files)],
+		['diff', '--name-only', '-z', '--no-renames', '--ignore-submodules=none', `${stashRef}^1`, `${stashRef}^2`, '--', ...literalPathspecs(files)],
 		gitRoot,
 	);
 	const stagedFiles = staged.split('\0').filter(f => f && !untracked.has(f));
@@ -566,7 +566,24 @@ export async function restoreIndexFromStash(
 		await execGit(['reset', '--quiet', `${stashRef}^2`, '--', ...literalPathspecs(toRestore)], gitRoot);
 	}
 
-	const stillStaged = untrackedFiles.filter(f => {
+	// An untracked directory stands for the files under it that the stash added
+	const expanded: string[] = [];
+	for (const f of untrackedFiles) {
+		let isDir = f.endsWith('/');
+		try {
+			isDir = isDir || fs.lstatSync(path.join(gitRoot, f)).isDirectory();
+		} catch { /* missing: not a directory */ }
+		if (!isDir) {
+			expanded.push(f);
+			continue;
+		}
+		const list = async (commit: string) => (await execGit(['ls-tree', '-r', '-z', '--name-only', commit, '--', ...literalPathspecs([f])], gitRoot)).split('\0').filter(Boolean);
+		const inBase = new Set(await list(`${stashRef}^1`));
+		const added = [...await list(`${stashRef}^2`),
+			...(await revParse(`${stashRef}^3`, gitRoot) !== undefined ? await list(`${stashRef}^3`) : [])];
+		expanded.push(...new Set(added.filter(p => !inBase.has(p))));
+	}
+	const stillStaged = expanded.filter(f => {
 		if (alreadyStaged.has(f)) {
 			return false; // staged by the user before a forced unstash
 		}
@@ -587,8 +604,8 @@ export async function restoreIndexFromStash(
 async function stashPathsOutside(stashCommit: string, files: readonly string[], gitRoot: string): Promise<string[]> {
 	const names = async (args: string[]) => (await execGit(args, gitRoot)).split('\0').filter(Boolean);
 	const paths = new Set([
-		...await names(['diff', '--name-only', '-z', '--no-renames', `${stashCommit}^1`, stashCommit]),
-		...await names(['diff', '--name-only', '-z', '--no-renames', `${stashCommit}^1`, `${stashCommit}^2`]),
+		...await names(['diff', '--name-only', '-z', '--no-renames', '--ignore-submodules=none', `${stashCommit}^1`, stashCommit]),
+		...await names(['diff', '--name-only', '-z', '--no-renames', '--ignore-submodules=none', `${stashCommit}^1`, `${stashCommit}^2`]),
 		...(await revParse(`${stashCommit}^3`, gitRoot) !== undefined
 			? await names(['ls-tree', '-r', '-z', '--name-only', `${stashCommit}^3`]) : []),
 	]);
@@ -600,8 +617,8 @@ async function stashPathsOutside(stashCommit: string, files: readonly string[], 
 async function stashTouchesFiles(stashCommit: string, files: readonly string[], gitRoot: string): Promise<boolean> {
 	const spec = ['--', ...literalPathspecs(files)];
 	const changed = async (args: string[]) => (await execGit([...args, ...spec], gitRoot)).length > 0;
-	if (await changed(['diff', '--name-only', '-z', '--no-renames', `${stashCommit}^1`, stashCommit])
-		|| await changed(['diff', '--name-only', '-z', '--no-renames', `${stashCommit}^1`, `${stashCommit}^2`])) {
+	if (await changed(['diff', '--name-only', '-z', '--no-renames', '--ignore-submodules=none', `${stashCommit}^1`, stashCommit])
+		|| await changed(['diff', '--name-only', '-z', '--no-renames', '--ignore-submodules=none', `${stashCommit}^1`, `${stashCommit}^2`])) {
 		return true;
 	}
 	return await revParse(`${stashCommit}^3`, gitRoot) !== undefined
@@ -726,7 +743,7 @@ export async function applyStashedChangelist(
 	// Files staged before applying (only possible when forced) keep their index entry
 	let alreadyStaged = new Set<string>();
 	try {
-		const out = await execGit(['diff', '--cached', '--name-only', '-z', '--no-renames', '--', ...literalPathspecs(files)], gitRoot);
+		const out = await execGit(['diff', '--cached', '--name-only', '-z', '--no-renames', '--ignore-submodules=none', '--', ...literalPathspecs(files)], gitRoot);
 		alreadyStaged = new Set(out.split('\0').filter(Boolean));
 	} catch {
 		// No HEAD yet, or similar: nothing can be staged against it

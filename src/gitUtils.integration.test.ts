@@ -349,6 +349,21 @@ describe('applyStashedChangelist', () => {
 		expect(read('u2.txt')).toBe('in the way\n');
 	});
 
+	it('unstages only the files an untracked directory brought back', async () => {
+		fs.mkdirSync(path.join(repo, 'dir'));
+		write('dir/new.txt', 'new\n');
+		const { commit } = await stash('one', ['dir/'], true);
+		// Staged by the user meanwhile, with a further unstaged edit
+		write('dir/mine.txt', 'staged\n');
+		git('add', 'dir/mine.txt');
+		write('dir/mine.txt', 'staged and edited\n');
+		const result = await applyStashedChangelist(commit, ['dir/'], ['dir/'], repo);
+		expect(result.outcome).toBe('applied');
+		const status = await getGitStatus(repo);
+		expect(status.get('dir/new.txt')).toBe('??');
+		expect(status.get('dir/mine.txt')).toBe('AM');
+	});
+
 	it('filters the stash without a configured Git identity', async () => {
 		write('a.txt', 'mine\n');
 		write('b.txt', 'other\n');
