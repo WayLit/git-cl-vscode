@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
-import { getGitRoot, getGitDir, getGitCommonDir, getGitStatus, gitAdd, gitReset, gitCommit, gitCheckout, gitStashPush, gitStashDrop, gitStashPop, getCurrentBranch, gitCheckoutBranch, gitBranchExists, gitCheckoutExistingBranch, findStashEntry, findOrphanedStashes, applyStashedChangelist } from './gitUtils';
+import { getGitRoot, getGitDir, getGitCommonDir, getGitStatus, gitAdd, gitReset, gitCommit, gitCheckout, gitStashPush, getCurrentBranch, gitCheckoutBranch, gitBranchExists, gitCheckoutExistingBranch, findStashEntry, findOrphanedStashes, applyStashedChangelist } from './gitUtils';
 import { ChangelistTreeDataProvider, TreeNode, ViewMode } from './changelistTreeProvider';
 import { findStaleEntries, validateChangelistName } from './changelistStore';
 import { FileCategories, StashMetadata, describeStashOrigin } from './stashStore';
@@ -734,9 +734,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				return;
 			}
 
-			const success = await unstashSingleChangelist(scmProvider, name, gitRoot, false);
-			if (success) {
+			const result = await unstashSingleChangelist(scmProvider, name, gitRoot, false);
+			if (result !== 'failed') {
 				await scmProvider.refresh();
+			}
+			if (result === 'ok') {
 				vscode.window.showInformationMessage(
 					`git-cl: Unstashed changelist "${name}".`
 				);
@@ -753,9 +755,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				return;
 			}
 
-			const success = await unstashSingleChangelist(scmProvider, name, gitRoot, true);
-			if (success) {
+			const result = await unstashSingleChangelist(scmProvider, name, gitRoot, true);
+			if (result !== 'failed') {
 				await scmProvider.refresh();
+			}
+			if (result === 'ok') {
 				vscode.window.showInformationMessage(
 					`git-cl: Unstashed changelist "${name}".`
 				);
@@ -777,7 +781,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
 			let unstashedCount = 0;
 			for (const name of names) {
-				const success = await unstashSingleChangelist(scmProvider, name, gitRoot, false);
+				const success = await unstashSingleChangelist(scmProvider, name, gitRoot, false) === 'ok';
 				if (success) {
 					unstashedCount++;
 				}
@@ -935,8 +939,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			}
 
 			// Unstash the target changelist only
-			const unstashSuccess = await unstashSingleChangelist(scmProvider, name, gitRoot, true);
-			if (!unstashSuccess) {
+			const unstashResult = await unstashSingleChangelist(scmProvider, name, gitRoot, true);
+			if (unstashResult === 'conflict') {
+				// The working tree has conflicts, so switching back is not possible;
+				// the other changelists stay stashed for the user to unstash later
+				await scmProvider.refresh();
+				vscode.window.showErrorMessage(
+					`git-cl: Created branch "${branchName}", but changelist "${name}" was unstashed with conflicts. Resolve them before continuing.`
+				);
+				return;
+			}
+			if (unstashResult === 'failed') {
 				// Rollback: switch back to original branch, unstash everything
 				try {
 					if (currentBranch) {
@@ -1363,13 +1376,19 @@ async function stashSingleChangelist(
 	};
 
 	try {
+		// Reload: git-cl may have changed the file during the Git calls above
+		stashStore.load();
 		stashStore.setStash(name, metadata);
 		stashStore.save();
 	} catch (e: unknown) {
-		// Rollback: drop the stash we just created
-		try { await gitStashDrop(stashRef, gitRoot); } catch { /* best effort */ }
+		// Rollback: bring the changes back from the stash just created (not
+		// drop it: it holds the only copy); keep it if that does not work out
 		const msg = e instanceof Error ? e.message : String(e);
-		vscode.window.showErrorMessage(`git-cl: Failed to save stash metadata: ${msg}`);
+		const undo = await applyStashedChangelist(created.commit, stashableFiles, fileCategories.untracked, gitRoot);
+		const where = undo.outcome === 'applied' && !undo.stashKept
+			? 'Your changes were restored.'
+			: `Your changes are in the stash "${stashMessage}" (see "git stash list").`;
+		vscode.window.showErrorMessage(`git-cl: Failed to save stash metadata: ${msg} ${where}`);
 		return false;
 	}
 
@@ -1378,11 +1397,11 @@ async function stashSingleChangelist(
 		store.deleteChangelist(name);
 		store.save();
 	} catch (e: unknown) {
-		// Rollback: remove from stash store and pop stash
+		// Rollback: remove from stash store and bring the changes back
 		try {
 			stashStore.removeStash(name);
 			stashStore.save();
-			await gitStashPop(stashRef, gitRoot);
+			await applyStashedChangelist(created.commit, stashableFiles, fileCategories.untracked, gitRoot);
 		} catch { /* best effort */ }
 		const msg = e instanceof Error ? e.message : String(e);
 		vscode.window.showErrorMessage(`git-cl: Failed to update changelist data: ${msg}`);
@@ -1441,24 +1460,26 @@ async function pickStashedChangelistForAction(
 }
 
 /**
- * Unstash a single changelist: validate branch/conflicts, find stash ref,
- * pop stash, and restore changelist to cl.json.
+ * Unstash a single changelist: validate branch/conflicts, find the stash,
+ * apply it, and restore the changelist to cl.json.
  * If force is true, skip branch and conflict checks.
- * Returns true on success, false on failure (with error shown to user).
+ * Returns 'ok' on success; 'conflict' if the changes were applied with
+ * conflicts (the changelist is restored, the stash kept); 'failed' if
+ * nothing changed. Errors and warnings are shown to the user.
  */
 async function unstashSingleChangelist(
 	scmProvider: ChangelistTreeDataProvider,
 	name: string,
 	gitRoot: string,
 	force: boolean
-): Promise<boolean> {
+): Promise<'ok' | 'conflict' | 'failed'> {
 	const stashStore = scmProvider.getStashStore();
 	stashStore.load();
 	const metadata = stashStore.getStash(name);
 
 	if (!metadata) {
 		vscode.window.showErrorMessage(`git-cl: No stash found for changelist "${name}".`);
-		return false;
+		return 'failed';
 	}
 
 	if (!force) {
@@ -1480,7 +1501,7 @@ async function unstashSingleChangelist(
 				'Cancel'
 			);
 			if (answer !== 'Unstash Anyway') {
-				return false;
+				return 'failed';
 			}
 		}
 
@@ -1490,7 +1511,7 @@ async function unstashSingleChangelist(
 			gitStatusMap = await getGitStatus(gitRoot);
 		} catch {
 			vscode.window.showErrorMessage('git-cl: Failed to read git status.');
-			return false;
+			return 'failed';
 		}
 
 		const conflicts: string[] = [];
@@ -1514,7 +1535,7 @@ async function unstashSingleChangelist(
 				'Cancel'
 			);
 			if (answer !== 'Unstash Anyway') {
-				return false;
+				return 'failed';
 			}
 		}
 	}
@@ -1529,7 +1550,7 @@ async function unstashSingleChangelist(
 		vscode.window.showErrorMessage(
 			`git-cl: Could not find git stash for changelist "${name}". The stash may have been popped or dropped outside git-cl; "Prune Changelists" removes the record.`
 		);
-		return false;
+		return 'failed';
 	}
 
 	// Apply only this changelist's files, restore what was staged, then drop the stash
@@ -1538,8 +1559,9 @@ async function unstashSingleChangelist(
 	const result = await applyStashedChangelist(stashEntry.commit, metadata.files, untrackedFiles, gitRoot);
 	if (result.outcome === 'failed') {
 		vscode.window.showErrorMessage(`git-cl: Failed to unstash changelist "${name}": ${result.message}`);
-		return false;
+		return 'failed';
 	}
+	const conflicted = result.outcome === 'conflict';
 	if (result.outcome === 'conflict') {
 		// The changes are in the working tree with conflict markers; unstashing
 		// again would apply them twice, so the changelist is restored below and
@@ -1551,11 +1573,11 @@ async function unstashSingleChangelist(
 	} else {
 		if (result.notRestored.length > 0) {
 			vscode.window.showWarningMessage(
-				`git-cl: These files were changed or staged since they were stashed; their staged changes from the stash are now unstaged: ${result.notRestored.join(', ')}`
+				`git-cl: These files were changed or staged since they were stashed; their staged changes from the stash are now unstaged: ${result.notRestored.join(', ')}. The stash is kept as ${stashRef} in case you need the staged version.`
 			);
 		}
 		if (result.indexRestoreFailed) {
-			vscode.window.showWarningMessage('git-cl: Your changes are back, but which of them are staged may differ from before.');
+			vscode.window.showWarningMessage(`git-cl: Your changes are back, but which of them are staged may differ from before. The stash is kept as ${stashRef}.`);
 		}
 		if (result.unfiltered) {
 			vscode.window.showWarningMessage(
@@ -1574,7 +1596,7 @@ async function unstashSingleChangelist(
 	} catch (e: unknown) {
 		const msg = e instanceof Error ? e.message : String(e);
 		vscode.window.showErrorMessage(`git-cl: Failed to update stash metadata: ${msg}`);
-		return false;
+		return 'failed';
 	}
 
 	// Restore changelist to cl.json (reloaded: it may have changed meanwhile)
@@ -1591,10 +1613,10 @@ async function unstashSingleChangelist(
 		} catch { /* best effort */ }
 		const msg = e instanceof Error ? e.message : String(e);
 		vscode.window.showErrorMessage(`git-cl: Failed to restore changelist data: ${msg}`);
-		return false;
+		return 'failed';
 	}
 
-	return true;
+	return conflicted ? 'conflict' : 'ok';
 }
 
 // ANSI color codes for output channel formatting

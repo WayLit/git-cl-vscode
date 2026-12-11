@@ -421,13 +421,23 @@ export async function restoreIndexFromStash(
 
 	const toRestore: string[] = [];
 	const notRestored: string[] = [];
+	// Mode and hash of a path in a commit, so a changed executable bit counts as a change
+	const treeEntry = async (rev: string, file: string): Promise<string | undefined> => {
+		try {
+			const out = await execGit(['ls-tree', '-z', rev, '--', ...literalPathspecs([file])], gitRoot);
+			const entry = out.split('\0').find(e => e.endsWith('\t' + file));
+			return entry?.substring(0, entry.indexOf('\t'));
+		} catch {
+			return undefined;
+		}
+	};
 	for (const file of stagedFiles) {
 		if (alreadyStaged.has(file)) {
 			notRestored.push(file);
 			continue;
 		}
-		const before = await revParse(`${stashRef}^1:${file}`, gitRoot);
-		const now = await revParse(`HEAD:${file}`, gitRoot);
+		const before = await treeEntry(`${stashRef}^1`, file);
+		const now = await treeEntry('HEAD', file);
 		(before === now ? toRestore : notRestored).push(file);
 	}
 	if (toRestore.length > 0) {
@@ -435,6 +445,9 @@ export async function restoreIndexFromStash(
 	}
 
 	const stillStaged = untrackedFiles.filter(f => {
+		if (alreadyStaged.has(f)) {
+			return false; // staged by the user before a forced unstash
+		}
 		try {
 			fs.lstatSync(path.join(gitRoot, f));
 			return true;
@@ -457,6 +470,11 @@ export type ApplyStashResult =
 		indexRestoreFailed: boolean;
 		/** The stash could not be limited to the changelist's files and was applied whole */
 		unfiltered: boolean;
+		/**
+		 * The stash was not dropped: its staged version of some files was not
+		 * restored and may hold the only copy of those edits.
+		 */
+		stashKept: boolean;
 		dropFailed: boolean;
 	}
 	| { outcome: 'conflict'; unfiltered: boolean }
@@ -519,17 +537,22 @@ export async function applyStashedChangelist(
 		indexRestoreFailed = true;
 	}
 
+	// Keep the stash if its staged version of a file was not restored: edits
+	// that were only staged (and changed again in the working tree) are only there
+	const stashKept = notRestored.length > 0 || indexRestoreFailed;
 	let dropFailed = false;
-	try {
-		const entry = (await gitStashList(gitRoot))?.find(e => e.commit === stashCommit);
-		if (!entry) {
-			throw new Error('stash no longer listed');
+	if (!stashKept) {
+		try {
+			const entry = (await gitStashList(gitRoot))?.find(e => e.commit === stashCommit);
+			if (!entry) {
+				throw new Error('stash no longer listed');
+			}
+			await execGit(['stash', 'drop', '--quiet', entry.ref], gitRoot);
+		} catch {
+			dropFailed = true;
 		}
-		await execGit(['stash', 'drop', '--quiet', entry.ref], gitRoot);
-	} catch {
-		dropFailed = true;
 	}
-	return { outcome: 'applied', notRestored, indexRestoreFailed, unfiltered, dropFailed };
+	return { outcome: 'applied', notRestored, indexRestoreFailed, unfiltered, stashKept, dropFailed };
 }
 
 /**

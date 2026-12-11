@@ -132,7 +132,7 @@ describe('applyStashedChangelist', () => {
 		expect((await getGitStatus(repo)).has('a.txt')).toBe(false);
 
 		const result = await applyStashedChangelist(commit, ['a.txt'], [], repo);
-		expect(result).toMatchObject({ outcome: 'applied', notRestored: [], indexRestoreFailed: false, unfiltered: false, dropFailed: false });
+		expect(result).toMatchObject({ outcome: 'applied', notRestored: [], indexRestoreFailed: false, unfiltered: false, stashKept: false, dropFailed: false });
 		expect((await getGitStatus(repo)).get('a.txt')).toBe('MM');
 		expect(git('show', ':a.txt')).toBe('staged\n');
 		expect(read('a.txt')).toBe('staged and more\n');
@@ -192,6 +192,35 @@ describe('applyStashedChangelist', () => {
 		} else {
 			expect(result.outcome).toBe('conflict');
 		}
+	});
+
+	it('keeps the stash when a staged version could not be restored, since it may be the only copy', async () => {
+		write('a.txt', '1\n2\n3\n4\n5\n6\n7\n');
+		git('commit', '-q', '-am', 'lines');
+		write('a.txt', '1\n2\n3\n4\n5\n6\nstaged only\n');
+		git('add', 'a.txt');
+		write('a.txt', '1\n2\n3\n4\n5\n6\nworking\n');
+		const { commit } = await stash('one', ['a.txt']);
+		write('a.txt', 'branch\n2\n3\n4\n5\n6\n7\n');
+		git('commit', '-q', '-am', 'branch change');
+
+		const result = await applyStashedChangelist(commit, ['a.txt'], [], repo);
+		expect(result).toMatchObject({ outcome: 'applied', notRestored: ['a.txt'], stashKept: true });
+		expect(git('stash', 'list')).toContain('git-cl-stash:one:');
+		expect(git('show', `${commit}^2:a.txt`)).toContain('staged only');
+	});
+
+	it('does not restore a stashed index entry over a mode change made on the branch', async () => {
+		write('a.txt', 'staged\n');
+		git('add', 'a.txt');
+		const { commit } = await stash('one', ['a.txt']);
+		fs.chmodSync(path.join(repo, 'a.txt'), 0o755);
+		git('add', 'a.txt');
+		git('commit', '-q', '-m', 'make executable');
+
+		const result = await applyStashedChangelist(commit, ['a.txt'], [], repo);
+		expect(result).toMatchObject({ outcome: 'applied', notRestored: ['a.txt'] });
+		expect(git('ls-files', '-s', 'a.txt')).toMatch(/^100755 /);
 	});
 
 	it('reports a conflict and keeps the stash', async () => {
