@@ -1,5 +1,5 @@
 import * as path from 'path';
-import { isPlainObject, isStringList, readMetadataFile, writeMetadataFile } from './metadataFile';
+import { dictionary, isPlainObject, isStringList, readMetadataFile, writeMetadataFile } from './metadataFile';
 
 /** JSON shape of cl.json: mapping of changelist name → file paths */
 export type ChangelistData = Record<string, string[]>;
@@ -97,9 +97,14 @@ export function checkChangelistData(data: unknown): string | null {
  *
  * Data format is compatible with the Python git-cl tool.
  */
+/** Own-key check, so names like "constructor" are not found on Object.prototype. */
+function hasOwn(obj: object, key: string): boolean {
+	return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
 export class ChangelistStore {
 	private readonly filePath: string;
-	private data: ChangelistData = {};
+	private data: ChangelistData = dictionary();
 	private loaded = true;
 
 	/** @param gitDir the worktree's own git directory (`git rev-parse --git-dir`), where git-cl keeps its files */
@@ -114,8 +119,8 @@ export class ChangelistStore {
 	 */
 	load(): void {
 		this.loaded = false;
-		this.data = {};
-		this.data = readMetadataFile(this.filePath, checkChangelistData) as ChangelistData;
+		this.data = dictionary();
+		this.data = dictionary(Object.entries(readMetadataFile(this.filePath, checkChangelistData) as ChangelistData));
 		this.loaded = true;
 	}
 
@@ -124,7 +129,7 @@ export class ChangelistStore {
 		if (!this.loaded) {
 			throw new Error(`Refusing to overwrite ${this.filePath}: it could not be read.`);
 		}
-		const toWrite: ChangelistData = {};
+		const toWrite: ChangelistData = dictionary();
 		for (const [name, files] of Object.entries(this.data)) {
 			if (files.length > 0) {
 				toWrite[name] = files;
@@ -140,7 +145,7 @@ export class ChangelistStore {
 
 	/** Get files in a specific changelist. Returns empty array if not found. */
 	getFiles(name: string): readonly string[] {
-		return this.data[name] ?? [];
+		return hasOwn(this.data, name) ? this.data[name] : [];
 	}
 
 	/** Get all changelist names. */
@@ -181,7 +186,7 @@ export class ChangelistStore {
 		}
 
 		// Add to target changelist
-		if (!this.data[name]) {
+		if (!hasOwn(this.data, name)) {
 			this.data[name] = [];
 		}
 		const existing = new Set(this.data[name]);
@@ -195,7 +200,7 @@ export class ChangelistStore {
 
 	/** Remove files from a specific changelist. */
 	removeFiles(name: string, files: string[]): void {
-		if (!this.data[name]) {
+		if (!hasOwn(this.data, name)) {
 			return;
 		}
 		const toRemove = new Set(files.map(f => sanitizeFilePath(f, this.gitRoot)));
@@ -208,14 +213,14 @@ export class ChangelistStore {
 		if (nameError) {
 			throw new Error(nameError);
 		}
-		if (!this.data[name]) {
+		if (!hasOwn(this.data, name)) {
 			this.data[name] = [];
 		}
 	}
 
 	/** Delete a changelist entirely. Returns the files that were in it. */
 	deleteChangelist(name: string): string[] {
-		const files = this.data[name] ?? [];
+		const files = hasOwn(this.data, name) ? this.data[name] : [];
 		delete this.data[name];
 		return [...files];
 	}
@@ -223,7 +228,7 @@ export class ChangelistStore {
 	/** Remove stale entries; changelists emptied by this are deleted, like `git cl prune`. */
 	prune(stale: Readonly<ChangelistData>): void {
 		for (const [name, files] of Object.entries(stale)) {
-			const current = this.data[name];
+			const current = hasOwn(this.data, name) ? this.data[name] : undefined;
 			if (!current) {
 				continue;
 			}
@@ -253,7 +258,7 @@ export class ChangelistStore {
 		if (source === target) {
 			throw new Error(`Source and target are both "${source}"`);
 		}
-		if (!this.data[source]) {
+		if (!hasOwn(this.data, source)) {
 			throw new Error(stashedNames.has(source)
 				? `Changelist "${source}" is stashed; unstash it before moving it`
 				: `Changelist "${source}" not found`);
@@ -262,10 +267,10 @@ export class ChangelistStore {
 		if (stashedNames.has(target)) {
 			throw new Error(`Changelist "${target}" is stashed; unstash it first, or choose another name`);
 		}
-		const targetFiles = this.data[target];
+		const targetFiles = hasOwn(this.data, target) ? this.data[target] : undefined;
 		if (!targetFiles) {
-			this.data = Object.fromEntries(
-				Object.entries(this.data).map(([name, files]) => [name === source ? target : name, files])
+			this.data = dictionary(
+				Object.entries(this.data).map(([name, files]) => [name === source ? target : name, files] as const)
 			);
 			return 'renamed';
 		}
@@ -280,7 +285,7 @@ export class ChangelistStore {
 
 	/** Delete all changelists. */
 	deleteAll(): void {
-		this.data = {};
+		this.data = dictionary();
 	}
 
 	/** Find which changelist a file belongs to. Returns null if unassigned. */

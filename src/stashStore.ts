@@ -1,5 +1,5 @@
 import * as path from 'path';
-import { isPlainObject, isStringList, readMetadataFile, writeMetadataFile } from './metadataFile';
+import { dictionary, isPlainObject, isStringList, readMetadataFile, writeMetadataFile } from './metadataFile';
 
 /**
  * Categories of files in a stash. git-cl writes `deleted_files`; only
@@ -68,7 +68,7 @@ export function checkStashData(data: unknown): string | null {
  */
 export class StashStore {
 	private readonly filePath: string;
-	private data: StashData = {};
+	private data: StashData = dictionary();
 	private loaded = true;
 
 	/** @param gitDir the worktree's own git directory (`git rev-parse --git-dir`), where git-cl keeps its files */
@@ -83,8 +83,8 @@ export class StashStore {
 	 */
 	load(): void {
 		this.loaded = false;
-		this.data = {};
-		this.data = readMetadataFile(this.filePath, checkStashData) as StashData;
+		this.data = dictionary();
+		this.data = dictionary(Object.entries(readMetadataFile(this.filePath, checkStashData) as StashData));
 		this.loaded = true;
 	}
 
@@ -103,7 +103,7 @@ export class StashStore {
 
 	/** Get metadata for a specific stashed changelist. */
 	getStash(name: string): Readonly<StashMetadata> | undefined {
-		return this.data[name];
+		return Object.prototype.hasOwnProperty.call(this.data, name) ? this.data[name] : undefined;
 	}
 
 	/** Get all stashed changelist names. */

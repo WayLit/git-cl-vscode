@@ -231,6 +231,19 @@ describe('ChangelistStore', () => {
 			expect(store.getFiles('dst')).toEqual(['c.ts', 'a.ts', 'b.ts']);
 		});
 
+		it('treats names like constructor and __proto__ as ordinary names', () => {
+			store.addFiles('a', ['a.ts']);
+			expect(store.moveChangelist('a', 'constructor')).toBe('renamed');
+			expect(store.getFiles('toString')).toEqual([]);
+			store.addFiles('__proto__', ['b.ts']);
+			expect(store.getNames()).toEqual(['constructor', '__proto__']);
+			store.save();
+			const reloaded = new ChangelistStore(tmpDir);
+			reloaded.load();
+			expect(reloaded.getFiles('__proto__')).toEqual(['b.ts']);
+			expect(reloaded.getFiles('constructor')).toEqual(['a.ts']);
+		});
+
 		it('refuses stashed changelists as source or target', () => {
 			store.addFiles('active', ['a.ts']);
 			expect(() => store.moveChangelist('stashed', 'x', new Set(['stashed']))).toThrow(/stashed/);

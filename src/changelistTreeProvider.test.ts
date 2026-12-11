@@ -64,6 +64,7 @@ vi.mock('./gitUtils', () => ({
 describe('ChangelistTreeDataProvider refresh', () => {
 	let tmpDir: string;
 	let worktreeDir: string;
+	let commonDir: string;
 	let provider: ChangelistTreeDataProvider;
 
 	beforeEach(async () => {
@@ -72,11 +73,12 @@ describe('ChangelistTreeDataProvider refresh', () => {
 		mocks.getGitStatus.mockReset().mockResolvedValue(new Map());
 		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-cl-tree-'));
 		worktreeDir = path.join(tmpDir, 'worktree-git');
+		commonDir = path.join(tmpDir, 'common-git');
 		fs.mkdirSync(worktreeDir);
 		mocks.showErrorMessage.mockReset();
 		fs.writeFileSync(path.join(worktreeDir, 'cl.json'), JSON.stringify({ feature: ['file.txt'] }));
 		fs.writeFileSync(path.join(tmpDir, 'file.txt'), '');
-		provider = new ChangelistTreeDataProvider(tmpDir, undefined, worktreeDir);
+		provider = new ChangelistTreeDataProvider(tmpDir, undefined, worktreeDir, commonDir);
 		await provider.refresh();
 	});
 
@@ -92,6 +94,7 @@ describe('ChangelistTreeDataProvider refresh', () => {
 			{ dir: worktreeDir, file: 'cl-stashes.json' },
 			{ dir: worktreeDir, file: 'index' },
 			{ dir: worktreeDir, file: 'HEAD' },
+			{ dir: commonDir, file: 'logs/refs/stash' },
 		]);
 	});
 

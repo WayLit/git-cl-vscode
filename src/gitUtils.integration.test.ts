@@ -13,7 +13,7 @@ import {
 	findOrphanedStashes,
 	findStashRef,
 	getGitStatus,
-	getNewestStashCommit,
+	findStashEntry,
 	gitCommit,
 	gitStashPush,
 } from './gitUtils';
@@ -37,7 +37,7 @@ function read(file: string): string {
 async function stash(name: string, files: string[], untracked = false): Promise<{ message: string; commit: string }> {
 	const message = `git-cl-stash:${name}:2026-12-11T00:00:00.000Z`;
 	await gitStashPush(message, repo, files, { includeUntracked: untracked });
-	return { message, commit: (await getNewestStashCommit(repo))! };
+	return { message, commit: (await findStashEntry({ stash_message: message }, name, repo))!.commit };
 }
 
 beforeEach(() => {
@@ -128,11 +128,11 @@ describe('applyStashedChangelist', () => {
 		write('a.txt', 'staged\n');
 		git('add', 'a.txt');
 		write('a.txt', 'staged and more\n');
-		await stash('one', ['a.txt']);
+		const { commit } = await stash('one', ['a.txt']);
 		expect((await getGitStatus(repo)).has('a.txt')).toBe(false);
 
-		const result = await applyStashedChangelist('stash@{0}', ['a.txt'], [], repo);
-		expect(result).toMatchObject({ outcome: 'applied', notRestored: [], indexRestoreFailed: false, dropFailed: false });
+		const result = await applyStashedChangelist(commit, ['a.txt'], [], repo);
+		expect(result).toMatchObject({ outcome: 'applied', notRestored: [], indexRestoreFailed: false, unfiltered: false, dropFailed: false });
 		expect((await getGitStatus(repo)).get('a.txt')).toBe('MM');
 		expect(git('show', ':a.txt')).toBe('staged\n');
 		expect(read('a.txt')).toBe('staged and more\n');
@@ -144,11 +144,11 @@ describe('applyStashedChangelist', () => {
 		write('b-new.txt', 'other\n');
 		git('add', 'b-new.txt');
 		write('a.txt', 'mine\n');
-		await stash('one', ['a.txt']);
+		const { commit } = await stash('one', ['a.txt']);
 		// The other changelist's file is dropped in the meantime
 		git('rm', '-q', '-f', 'b-new.txt');
 
-		const result = await applyStashedChangelist('stash@{0}', ['a.txt'], [], repo);
+		const result = await applyStashedChangelist(commit, ['a.txt'], [], repo);
 		expect(result.outcome).toBe('applied');
 		expect(fs.existsSync(path.join(repo, 'b-new.txt'))).toBe(false);
 		expect(read('a.txt')).toBe('mine\n');
@@ -157,10 +157,10 @@ describe('applyStashedChangelist', () => {
 	it('restores untracked files as untracked, stashed with --include-untracked', async () => {
 		write('new.txt', 'new\n');
 		write('a.txt', 'mod\n');
-		await stash('one', ['a.txt', 'new.txt'], true);
+		const { commit } = await stash('one', ['a.txt', 'new.txt'], true);
 		expect(fs.existsSync(path.join(repo, 'new.txt'))).toBe(false);
 
-		const result = await applyStashedChangelist('stash@{0}', ['a.txt', 'new.txt'], ['new.txt'], repo);
+		const result = await applyStashedChangelist(commit, ['a.txt', 'new.txt'], ['new.txt'], repo);
 		expect(result.outcome).toBe('applied');
 		const status = await getGitStatus(repo);
 		expect(status.get('new.txt')).toBe('??');
@@ -170,10 +170,10 @@ describe('applyStashedChangelist', () => {
 	it('unstashes a record stashed the way git-cl does (untracked files added to the index first)', async () => {
 		write('new.txt', 'new\n');
 		git('add', 'new.txt');
-		await stash('one', ['new.txt']);
+		const { commit } = await stash('one', ['new.txt']);
 		expect(fs.existsSync(path.join(repo, 'new.txt'))).toBe(false);
 
-		const result = await applyStashedChangelist('stash@{0}', ['new.txt'], ['new.txt'], repo);
+		const result = await applyStashedChangelist(commit, ['new.txt'], ['new.txt'], repo);
 		expect(result.outcome).toBe('applied');
 		expect((await getGitStatus(repo)).get('new.txt')).toBe('??');
 	});
@@ -181,11 +181,11 @@ describe('applyStashedChangelist', () => {
 	it('leaves a staged change unstaged when the file changed on the branch since', async () => {
 		write('a.txt', 'staged\n');
 		git('add', 'a.txt');
-		await stash('one', ['a.txt']);
+		const { commit } = await stash('one', ['a.txt']);
 		write('a.txt', 'a\nbranch line\n');
 		git('commit', '-q', '-am', 'branch change');
 
-		const result = await applyStashedChangelist('stash@{0}', ['a.txt'], [], repo);
+		const result = await applyStashedChangelist(commit, ['a.txt'], [], repo);
 		// Applying the change on a different base conflicts or merges; either way the index is not taken from the stash
 		if (result.outcome === 'applied') {
 			expect(result.notRestored).toEqual(['a.txt']);
@@ -196,21 +196,47 @@ describe('applyStashedChangelist', () => {
 
 	it('reports a conflict and keeps the stash', async () => {
 		write('a.txt', 'stashed\n');
-		await stash('one', ['a.txt']);
+		const { commit } = await stash('one', ['a.txt']);
 		write('a.txt', 'committed\n');
 		git('commit', '-q', '-am', 'conflicting');
 
-		const result = await applyStashedChangelist('stash@{0}', ['a.txt'], [], repo);
+		const result = await applyStashedChangelist(commit, ['a.txt'], [], repo);
 		expect(result.outcome).toBe('conflict');
 		expect(git('stash', 'list')).toContain('git-cl-stash:one:');
 	});
 
+	it('drops its own stash even after another stash was pushed on top', async () => {
+		write('a.txt', 'mine\n');
+		const { commit } = await stash('one', ['a.txt']);
+		write('b.txt', 'someone else\n');
+		git('stash', 'push', '-q', '-m', 'unrelated', '--', 'b.txt');
+
+		const result = await applyStashedChangelist(commit, ['a.txt'], [], repo);
+		expect(result).toMatchObject({ outcome: 'applied', dropFailed: false });
+		expect(git('stash', 'list')).toMatch(/^stash@\{0\}: On main: unrelated\n$/);
+	});
+
+	it('keeps changes already staged when a forced unstash merges into the file', async () => {
+		write('a.txt', '1\n2\n3\n4\n5\n6\n7\n');
+		git('commit', '-q', '-am', 'lines');
+		write('a.txt', '1\n2\n3\n4\n5\n6\nstash\n');
+		git('add', 'a.txt');
+		const { commit } = await stash('one', ['a.txt']);
+		write('a.txt', 'user\n2\n3\n4\n5\n6\n7\n');
+		git('add', 'a.txt');
+
+		const result = await applyStashedChangelist(commit, ['a.txt'], [], repo);
+		expect(result).toMatchObject({ outcome: 'applied', notRestored: ['a.txt'] });
+		expect(git('show', ':a.txt')).toBe('user\n2\n3\n4\n5\n6\n7\n');
+		expect(read('a.txt')).toBe('user\n2\n3\n4\n5\n6\nstash\n');
+	});
+
 	it('fails without changing anything when the stash cannot be applied', async () => {
 		write('new.txt', 'new\n');
-		await stash('one', ['new.txt'], true);
+		const { commit } = await stash('one', ['new.txt'], true);
 		write('new.txt', 'in the way\n');
 
-		const result = await applyStashedChangelist('stash@{0}', ['new.txt'], ['new.txt'], repo);
+		const result = await applyStashedChangelist(commit, ['new.txt'], ['new.txt'], repo);
 		expect(result.outcome).toBe('failed');
 		expect(read('new.txt')).toBe('in the way\n');
 		expect(git('stash', 'list')).toContain('git-cl-stash:one:');

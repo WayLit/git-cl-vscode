@@ -87,8 +87,16 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 	private forcedState: vscode.TreeItemCollapsibleState | undefined;
 	private generation = 0;
 
-	/** @param gitDir the worktree's own git directory (`git rev-parse --git-dir`), where git-cl keeps cl.json and cl-stashes.json */
-	constructor(private readonly gitRoot: string, private readonly outputChannel?: vscode.OutputChannel, private readonly gitDir: string = path.join(gitRoot, '.git')) {
+	/**
+	 * @param gitDir the worktree's own git directory (`git rev-parse --git-dir`), where git-cl keeps cl.json and cl-stashes.json
+	 * @param gitCommonDir the directory shared by all worktrees (`git rev-parse --git-common-dir`), which holds the stash list
+	 */
+	constructor(
+		private readonly gitRoot: string,
+		private readonly outputChannel?: vscode.OutputChannel,
+		private readonly gitDir: string = path.join(gitRoot, '.git'),
+		private readonly gitCommonDir: string = gitDir,
+	) {
 		this.changelistStore = new ChangelistStore(gitRoot, gitDir);
 		this.stashStore = new StashStore(gitRoot, gitDir);
 
@@ -113,6 +121,8 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 			{ dir: this.gitDir, file: 'cl-stashes.json' },
 			{ dir: this.gitDir, file: 'index' },
 			{ dir: this.gitDir, file: 'HEAD' },
+			// A stash popped or dropped with plain git (in any worktree) can orphan a stash record
+			{ dir: this.gitCommonDir, file: 'logs/refs/stash' },
 		];
 		for (const { dir, file } of patterns) {
 			const watcher = vscode.workspace.createFileSystemWatcher(

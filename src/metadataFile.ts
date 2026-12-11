@@ -70,6 +70,18 @@ export function writeMetadataFile(filePath: string, data: unknown): void {
 	}
 }
 
+/**
+ * A copy without a prototype, so that any changelist name, even
+ * "__proto__" or "constructor", is an ordinary key.
+ */
+export function dictionary<T>(entries: Iterable<readonly [string, T]> = []): Record<string, T> {
+	const result = Object.create(null) as Record<string, T>;
+	for (const [key, value] of entries) {
+		result[key] = value;
+	}
+	return result;
+}
+
 export function isStringList(value: unknown): value is string[] {
 	return Array.isArray(value) && value.every(v => typeof v === 'string');
 }

@@ -282,10 +282,15 @@ export function stashEntryMatches(entry: StashEntry, record: StashIdentity, name
 	return entry.message.includes(`git-cl-stash:${name}:`);
 }
 
+/** Find a stash record's entry in the stash list (its current reference and commit). */
+export async function findStashEntry(record: StashIdentity, name: string, gitRoot: string): Promise<StashEntry | undefined> {
+	const entries = await gitStashList(gitRoot) ?? [];
+	return entries.find(e => stashEntryMatches(e, record, name));
+}
+
 /** Find the current reference (e.g. "stash@{2}") of a stash record's stash. */
 export async function findStashRef(record: StashIdentity, name: string, gitRoot: string): Promise<string | undefined> {
-	const entries = await gitStashList(gitRoot) ?? [];
-	return entries.find(e => stashEntryMatches(e, record, name))?.ref;
+	return (await findStashEntry(record, name, gitRoot))?.ref;
 }
 
 /**
@@ -303,15 +308,6 @@ export async function findOrphanedStashes(records: Readonly<Record<string, Stash
 		return [];
 	}
 	return names.filter(name => !entries.some(e => stashEntryMatches(e, records[name], name))).sort();
-}
-
-/** Commit hash of the newest stash, or undefined if there is none. */
-export async function getNewestStashCommit(gitRoot: string): Promise<string | undefined> {
-	try {
-		return (await execGit(['rev-parse', '--verify', '--quiet', 'refs/stash'], gitRoot)).trim() || undefined;
-	} catch {
-		return undefined;
-	}
 }
 
 async function revParse(spec: string, gitRoot: string): Promise<string | undefined> {
@@ -404,6 +400,8 @@ export async function stashCommitForFiles(stashRef: string, files: readonly stri
  *   the staged content belongs to another base, and the file stays unstaged.
  * - Files that were untracked when stashed are unstaged again (git-cl adds
  *   them to the index to stash them).
+ * - Files in `alreadyStaged` had staged changes before the stash was applied
+ *   (a forced unstash); their index is left as it is, so those are not lost.
  *
  * @returns files whose staged changes could not be restored and are now unstaged
  */
@@ -412,6 +410,7 @@ export async function restoreIndexFromStash(
 	files: readonly string[],
 	untrackedFiles: readonly string[],
 	gitRoot: string,
+	alreadyStaged: ReadonlySet<string> = new Set(),
 ): Promise<string[]> {
 	const untracked = new Set(untrackedFiles);
 	const staged = await execGit(
@@ -423,6 +422,10 @@ export async function restoreIndexFromStash(
 	const toRestore: string[] = [];
 	const notRestored: string[] = [];
 	for (const file of stagedFiles) {
+		if (alreadyStaged.has(file)) {
+			notRestored.push(file);
+			continue;
+		}
 		const before = await revParse(`${stashRef}^1:${file}`, gitRoot);
 		const now = await revParse(`HEAD:${file}`, gitRoot);
 		(before === now ? toRestore : notRestored).push(file);
@@ -447,8 +450,16 @@ export async function restoreIndexFromStash(
 
 /** Result of applying a stashed changelist */
 export type ApplyStashResult =
-	| { outcome: 'applied'; notRestored: string[]; indexRestoreFailed: boolean; dropFailed: boolean }
-	| { outcome: 'conflict'; output: string }
+	| {
+		outcome: 'applied';
+		/** Files whose staged changes from the stash are now unstaged */
+		notRestored: string[];
+		indexRestoreFailed: boolean;
+		/** The stash could not be limited to the changelist's files and was applied whole */
+		unfiltered: boolean;
+		dropFailed: boolean;
+	}
+	| { outcome: 'conflict'; unfiltered: boolean }
 	| { outcome: 'failed'; message: string };
 
 /**
@@ -456,23 +467,38 @@ export type ApplyStashResult =
  * `git cl unstash` does: apply only the changelist's files from the stash,
  * restore their index entries, then drop the stash.
  *
+ * The stash is addressed by its commit hash throughout, since references
+ * like stash@{1} shift when anyone (another worktree too) pushes or drops a
+ * stash. It is dropped only if it is still in the stash list.
+ *
  * On conflicts the changes are in the working tree with conflict markers
  * and the stash is kept; unstashing again would apply them twice, so the
  * caller should restore the changelist. On failure nothing changed.
  */
 export async function applyStashedChangelist(
-	stashRef: string,
+	stashCommit: string,
 	files: readonly string[],
 	untrackedFiles: readonly string[],
 	gitRoot: string,
 ): Promise<ApplyStashResult> {
 	let toApply: string;
+	let unfiltered = false;
 	try {
-		toApply = await stashCommitForFiles(stashRef, files, gitRoot);
+		toApply = await stashCommitForFiles(stashCommit, files, gitRoot);
 	} catch {
-		// Applying the stash as it is still restores the changelist; only
-		// staged changes of other files may come back with it
-		toApply = stashRef;
+		// As git-cl does: applying the stash as it is still restores the
+		// changelist; only staged changes of other files may come back with it
+		toApply = stashCommit;
+		unfiltered = true;
+	}
+
+	// Files staged before applying (only possible when forced) keep their index entry
+	let alreadyStaged = new Set<string>();
+	try {
+		const out = await execGit(['diff', '--cached', '--name-only', '-z', '--no-renames', '--', ...literalPathspecs(files)], gitRoot);
+		alreadyStaged = new Set(out.split('\0').filter(Boolean));
+	} catch {
+		// No HEAD yet, or similar: nothing can be staged against it
 	}
 
 	try {
@@ -480,7 +506,7 @@ export async function applyStashedChangelist(
 	} catch (e: unknown) {
 		const output = e instanceof GitError ? e.output : String(e);
 		if (output.includes('CONFLICT')) {
-			return { outcome: 'conflict', output: output.trim() };
+			return { outcome: 'conflict', unfiltered };
 		}
 		return { outcome: 'failed', message: e instanceof Error ? e.message : String(e) };
 	}
@@ -488,18 +514,22 @@ export async function applyStashedChangelist(
 	let notRestored: string[] = [];
 	let indexRestoreFailed = false;
 	try {
-		notRestored = await restoreIndexFromStash(stashRef, files, untrackedFiles, gitRoot);
+		notRestored = await restoreIndexFromStash(stashCommit, files, untrackedFiles, gitRoot, alreadyStaged);
 	} catch {
 		indexRestoreFailed = true;
 	}
 
 	let dropFailed = false;
 	try {
-		await execGit(['stash', 'drop', '--quiet', stashRef], gitRoot);
+		const entry = (await gitStashList(gitRoot))?.find(e => e.commit === stashCommit);
+		if (!entry) {
+			throw new Error('stash no longer listed');
+		}
+		await execGit(['stash', 'drop', '--quiet', entry.ref], gitRoot);
 	} catch {
 		dropFailed = true;
 	}
-	return { outcome: 'applied', notRestored, indexRestoreFailed, dropFailed };
+	return { outcome: 'applied', notRestored, indexRestoreFailed, unfiltered, dropFailed };
 }
 
 /**

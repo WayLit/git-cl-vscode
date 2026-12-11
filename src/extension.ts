@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
-import { getGitRoot, getGitDir, getGitStatus, gitAdd, gitReset, gitCommit, gitCheckout, gitStashPush, gitStashDrop, gitStashPop, getCurrentBranch, gitCheckoutBranch, gitBranchExists, gitCheckoutExistingBranch, getNewestStashCommit, findStashRef, findOrphanedStashes, applyStashedChangelist } from './gitUtils';
+import { getGitRoot, getGitDir, getGitCommonDir, getGitStatus, gitAdd, gitReset, gitCommit, gitCheckout, gitStashPush, gitStashDrop, gitStashPop, getCurrentBranch, gitCheckoutBranch, gitBranchExists, gitCheckoutExistingBranch, findStashEntry, findOrphanedStashes, applyStashedChangelist } from './gitUtils';
 import { ChangelistTreeDataProvider, TreeNode, ViewMode } from './changelistTreeProvider';
 import { findStaleEntries, validateChangelistName } from './changelistStore';
 import { FileCategories, StashMetadata, describeStashOrigin } from './stashStore';
@@ -46,9 +46,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
 	// Like git-cl, keep changelists in the worktree's own git directory
 	// (`git rev-parse --git-dir`): each linked worktree has its own.
+	// The stash list is shared by all worktrees and lives in the common directory.
 	let gitDir: string;
+	let gitCommonDir: string;
 	try {
 		gitDir = await getGitDir(workspaceFolder.uri.fsPath);
+		gitCommonDir = await getGitCommonDir(workspaceFolder.uri.fsPath);
 	} catch (err) {
 		const msg = err instanceof Error ? err.message : String(err);
 		outputChannel.appendLine(`git-cl: Failed to resolve git directories: ${msg}`);
@@ -58,7 +61,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
 	// Initialize TreeView provider (changelists section in Source Control sidebar)
 	vscode.commands.executeCommand('setContext', 'git-cl:hasGitRoot', true);
-	const scmProvider = new ChangelistTreeDataProvider(gitRoot, outputChannel, gitDir);
+	const scmProvider = new ChangelistTreeDataProvider(gitRoot, outputChannel, gitDir, gitCommonDir);
 	const treeView = vscode.window.createTreeView('git-cl.changelists', {
 		treeDataProvider: scmProvider,
 		dragAndDropController: scmProvider,
@@ -283,7 +286,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
 			let outcome: 'renamed' | 'merged';
 			try {
-				outcome = store.moveChangelist(source, target.trim(), stashed);
+				// Reload: the CLI may have changed either file while the prompt was open
+				store.load();
+				stashStore.load();
+				outcome = store.moveChangelist(source, target.trim(), new Set(stashStore.getNames()));
 				store.save();
 			} catch (e: unknown) {
 				const msg = e instanceof Error ? e.message : String(e);
@@ -1253,8 +1259,11 @@ async function stashSingleChangelist(
 	name: string,
 	gitRoot: string
 ): Promise<boolean> {
+	// Load both files before changing Git state, so a damaged file stops here
 	const store = scmProvider.getChangelistStore();
 	store.load();
+	const stashStore = scmProvider.getStashStore();
+	stashStore.load();
 	const files = store.getFiles(name);
 
 	if (files.length === 0) {
@@ -1322,10 +1331,17 @@ async function stashSingleChangelist(
 		return false;
 	}
 
-	// The new stash is the newest one; its commit hash identifies it exactly,
-	// even if another worktree stashes a changelist with the same message
-	const stashRef = 'stash@{0}';
-	const stashCommit = await getNewestStashCommit(gitRoot);
+	// Find the stash just made by its message (unique to the millisecond),
+	// not as the newest stash: another worktree may have pushed one since.
+	// Its commit hash then identifies it exactly from now on.
+	const created = await findStashEntry({ stash_message: stashMessage }, name, gitRoot);
+	if (!created) {
+		vscode.window.showErrorMessage(
+			`git-cl: Stashed changelist "${name}" but could not find the stash afterwards. The changelist is kept; look for "${stashMessage}" in "git stash list".`
+		);
+		return false;
+	}
+	const stashRef = created.ref;
 
 	// Current branch for metadata; null in a detached HEAD, as git-cl writes it
 	let sourceBranch: string | null;
@@ -1336,9 +1352,6 @@ async function stashSingleChangelist(
 	}
 
 	// Save stash metadata to cl-stashes.json
-	const stashStore = scmProvider.getStashStore();
-	stashStore.load();
-
 	const metadata: StashMetadata = {
 		stash_ref: stashRef,
 		stash_message: stashMessage,
@@ -1346,7 +1359,7 @@ async function stashSingleChangelist(
 		timestamp,
 		source_branch: sourceBranch,
 		file_categories: fileCategories,
-		...(stashCommit ? { stash_commit: stashCommit } : {}),
+		stash_commit: created.commit,
 	};
 
 	try {
@@ -1506,9 +1519,13 @@ async function unstashSingleChangelist(
 		}
 	}
 
+	// Load cl.json now, so a damaged file stops before the stash is applied
+	const store = scmProvider.getChangelistStore();
+	store.load();
+
 	// Find the stash: by its commit hash, else by its message
-	const stashRef = await findStashRef(metadata, name, gitRoot);
-	if (!stashRef) {
+	const stashEntry = await findStashEntry(metadata, name, gitRoot);
+	if (!stashEntry) {
 		vscode.window.showErrorMessage(
 			`git-cl: Could not find git stash for changelist "${name}". The stash may have been popped or dropped outside git-cl; "Prune Changelists" removes the record.`
 		);
@@ -1517,7 +1534,8 @@ async function unstashSingleChangelist(
 
 	// Apply only this changelist's files, restore what was staged, then drop the stash
 	const untrackedFiles = metadata.file_categories?.untracked ?? [];
-	const result = await applyStashedChangelist(stashRef, metadata.files, untrackedFiles, gitRoot);
+	const stashRef = stashEntry.ref;
+	const result = await applyStashedChangelist(stashEntry.commit, metadata.files, untrackedFiles, gitRoot);
 	if (result.outcome === 'failed') {
 		vscode.window.showErrorMessage(`git-cl: Failed to unstash changelist "${name}": ${result.message}`);
 		return false;
@@ -1528,15 +1546,21 @@ async function unstashSingleChangelist(
 		// the stash is kept in case it is needed.
 		vscode.window.showWarningMessage(
 			`git-cl: Unstashed changelist "${name}" with conflicts. Resolve them in the working tree; the stash is kept as ${stashRef}.`
+				+ (result.unfiltered ? ' It could not be limited to this changelist\'s files, so changes of other files may have come back too.' : '')
 		);
 	} else {
 		if (result.notRestored.length > 0) {
 			vscode.window.showWarningMessage(
-				`git-cl: These files changed on this branch since they were stashed; their staged changes are now unstaged: ${result.notRestored.join(', ')}`
+				`git-cl: These files were changed or staged since they were stashed; their staged changes from the stash are now unstaged: ${result.notRestored.join(', ')}`
 			);
 		}
 		if (result.indexRestoreFailed) {
 			vscode.window.showWarningMessage('git-cl: Your changes are back, but which of them are staged may differ from before.');
+		}
+		if (result.unfiltered) {
+			vscode.window.showWarningMessage(
+				`git-cl: Could not limit the stash to the files of "${name}", so it was applied whole; staged changes of files in other changelists may have come back.`
+			);
 		}
 		if (result.dropFailed) {
 			vscode.window.showWarningMessage(`git-cl: Could not drop ${stashRef}; its changes are already restored.`);
@@ -1553,8 +1577,7 @@ async function unstashSingleChangelist(
 		return false;
 	}
 
-	// Restore changelist to cl.json
-	const store = scmProvider.getChangelistStore();
+	// Restore changelist to cl.json (reloaded: it may have changed meanwhile)
 	store.load();
 
 	try {
