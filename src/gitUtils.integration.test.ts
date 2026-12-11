@@ -433,6 +433,9 @@ describe('applyStashedChangelist', () => {
 		const result = await applyStashedChangelist(commit, ['dir/child', 'dir'], ['dir'], repo);
 		expect(result.outcome).toBe('applied');
 		expect(read('dir')).toBe('now a file\n');
+		const status = await getGitStatus(repo);
+		expect(status.get('dir/child')).toBe('D ');
+		expect(status.get('dir')).toBe('??');
 	});
 
 	it('refuses, changing nothing, when a file is in the way of a stashed untracked file', async () => {

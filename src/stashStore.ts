@@ -93,6 +93,8 @@ export class StashStore {
 		if (!this.loaded) {
 			throw new Error(`Refusing to overwrite ${this.filePath}: it could not be read.`);
 		}
+		// Damaged since it was loaded? Then this throws rather than overwrite it
+		readMetadataFile(this.filePath, checkStashData);
 		writeMetadataFile(this.filePath, this.data);
 	}
 

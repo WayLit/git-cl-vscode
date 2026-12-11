@@ -132,6 +132,14 @@ describe('StashStore', () => {
 			expect(fs.readFileSync(file).equals(bytes)).toBe(true);
 		});
 
+		it('refuses to save over a file damaged since it was loaded', () => {
+			store.load();
+			store.setStash('x', makeMetadata());
+			fs.writeFileSync(path.join(gitDir, 'cl-stashes.json'), '{ broken');
+			expect(() => store.save()).toThrow(/not valid JSON/);
+			expect(fs.readFileSync(path.join(gitDir, 'cl-stashes.json'), 'utf-8')).toBe('{ broken');
+		});
+
 		it('refuses a file with a byte order mark, as git-cl does', () => {
 			fs.writeFileSync(path.join(gitDir, 'cl-stashes.json'), '\uFEFF{}');
 			expect(() => store.load()).toThrow(/not valid JSON/);

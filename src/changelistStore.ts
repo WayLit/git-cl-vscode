@@ -130,6 +130,8 @@ export class ChangelistStore {
 		if (!this.loaded) {
 			throw new Error(`Refusing to overwrite ${this.filePath}: it could not be read.`);
 		}
+		// Damaged since it was loaded? Then this throws rather than overwrite it
+		readMetadataFile(this.filePath, checkChangelistData);
 		const toWrite: ChangelistData = dictionary();
 		for (const [name, files] of Object.entries(this.data)) {
 			if (files.length > 0) {

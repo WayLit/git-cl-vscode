@@ -246,9 +246,10 @@ export async function gitCommit(files: string[], message: string, gitRoot: strin
 		// Git refuses a commit of some paths while a merge or cherry-pick is in
 		// progress. Its commit must take the whole index: allowed only if the
 		// changelist holds every change, so nothing else is committed with it.
-		const inProgress = await Promise.all(['MERGE_HEAD', 'CHERRY_PICK_HEAD'].map(
-			ref => revParse(ref, gitRoot)));
-		if (inProgress.every(r => r === undefined)) {
+		// The state files themselves: rev-parse would also accept a branch named MERGE_HEAD
+		const statePaths = await Promise.all(['MERGE_HEAD', 'CHERRY_PICK_HEAD'].map(async name =>
+			path.resolve(gitRoot, (await execGit(['rev-parse', '--git-path', name], gitRoot)).trim())));
+		if (!statePaths.some(p => fs.existsSync(p))) {
 			throw e;
 		}
 		// Only staged content goes into a whole-index commit: check the index itself
@@ -601,8 +602,14 @@ export async function restoreIndexFromStash(
 			return false;
 		}
 	});
-	if (stillStaged.length > 0) {
-		await execGit(['reset', '--quiet', '--', ...literalPathspecs(stillStaged)], gitRoot);
+	// Only entries in the index: a reset of a path that is not (an untracked
+	// file restored where a directory was) would also undo the staged
+	// deletions under it
+	const inIndex = stillStaged.length === 0 ? new Set<string>()
+		: new Set((await execGit(['ls-files', '-z', '--', ...literalPathspecs(stillStaged)], gitRoot)).split('\0').filter(Boolean));
+	const toUnstage = stillStaged.filter(f => inIndex.has(f));
+	if (toUnstage.length > 0) {
+		await execGit(['reset', '--quiet', '--', ...literalPathspecs(toUnstage)], gitRoot);
 	}
 	return notRestored;
 }
