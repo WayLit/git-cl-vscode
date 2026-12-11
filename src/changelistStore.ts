@@ -4,11 +4,12 @@ import { dictionary, isPlainObject, isStringList, readMetadataFile, writeMetadat
 /** JSON shape of cl.json: mapping of changelist name → file paths */
 export type ChangelistData = Record<string, string[]>;
 
-/** Reserved git ref names that cannot be used as changelist names */
+/**
+ * Reserved names that cannot be used as changelist names: exactly git-cl's
+ * set (clutil_validate_name), so both tools accept the same names.
+ */
 const GIT_RESERVED_WORDS = new Set([
-	'HEAD', 'FETCH_HEAD', 'ORIG_HEAD', 'MERGE_HEAD',
-	'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_HEAD',
-	'stash', 'refs', 'objects', 'packed-refs',
+	'HEAD', 'FETCH_HEAD', 'ORIG_HEAD', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'index',
 ]);
 
 /** Pattern for valid changelist names: alphanumeric, hyphens, underscores, dots */
@@ -325,7 +326,7 @@ export function findStaleEntries(
 		return !statusPaths.some(p => p.startsWith(prefix) || (p.endsWith('/') && entry.startsWith(p)));
 	};
 
-	const stale: ChangelistData = {};
+	const stale: ChangelistData = dictionary();
 	for (const [name, files] of Object.entries(changelists)) {
 		const staleFiles = files.filter(isStale);
 		if (staleFiles.length > 0) {

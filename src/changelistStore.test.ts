@@ -48,12 +48,13 @@ describe('validateChangelistName', () => {
 		expect(validateChangelistName('ORIG_HEAD')).toContain('reserved git name');
 		expect(validateChangelistName('MERGE_HEAD')).toContain('reserved git name');
 		expect(validateChangelistName('CHERRY_PICK_HEAD')).toContain('reserved git name');
-		expect(validateChangelistName('REVERT_HEAD')).toContain('reserved git name');
-		expect(validateChangelistName('BISECT_HEAD')).toContain('reserved git name');
-		expect(validateChangelistName('stash')).toContain('reserved git name');
-		expect(validateChangelistName('refs')).toContain('reserved git name');
-		expect(validateChangelistName('objects')).toContain('reserved git name');
-		expect(validateChangelistName('packed-refs')).toContain('reserved git name');
+		expect(validateChangelistName('index')).toContain('reserved git name');
+	});
+
+	it('accepts the names git-cl accepts', () => {
+		for (const name of ['stash', 'refs', 'objects', 'packed-refs', 'REVERT_HEAD', 'BISECT_HEAD']) {
+			expect(validateChangelistName(name)).toBeNull();
+		}
 	});
 
 	it('accepts names similar to but not exactly reserved words', () => {
@@ -210,6 +211,13 @@ describe('ChangelistStore', () => {
 			store.addFiles('feature', ['src/a.ts']);
 			store.save();
 			expect(JSON.parse(fs.readFileSync(file, 'utf-8'))).toEqual({ feature: ['src/a.ts'] });
+		});
+	});
+
+	describe('findStaleEntries with unusual names', () => {
+		it('reports stale entries of a changelist named __proto__', () => {
+			const lists = JSON.parse('{"__proto__": ["clean.ts"]}');
+			expect(Object.entries(findStaleEntries(lists, new Map()))).toEqual([['__proto__', ['clean.ts']]]);
 		});
 	});
 

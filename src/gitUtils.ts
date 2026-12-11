@@ -120,7 +120,9 @@ export async function getGitDir(cwd: string): Promise<string> {
 export function parseGitStatus(output: string): GitStatusMap {
 	const result: GitStatusMap = new Map();
 	const renameSources = new Set<string>();
+	const renames = new Map<string, string>();
 	renameSourcesByStatus.set(result, renameSources);
+	renamesByStatus.set(result, renames);
 	const fields = output.split('\0');
 	let i = 0;
 	while (i < fields.length) {
@@ -133,6 +135,9 @@ export function parseGitStatus(output: string): GitStatusMap {
 		// A rename or copy is followed by a field with the original path
 		if (status.includes('R') || status.includes('C')) {
 			const origPath = fields[i++];
+			if (status.startsWith('R') && origPath) {
+				renames.set(filePath, origPath);
+			}
 			if (status.startsWith('R') && origPath && !result.has(origPath)) {
 				result.set(origPath, 'D ');
 				renameSources.add(origPath);
@@ -145,6 +150,28 @@ export function parseGitStatus(output: string): GitStatusMap {
 }
 
 const renameSourcesByStatus = new WeakMap<ReadonlyMap<string, string>, Set<string>>();
+const renamesByStatus = new WeakMap<ReadonlyMap<string, string>, Map<string, string>>();
+
+/** Staged renames in a parsed status: new path → old path. */
+export function getRenames(status: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
+	return renamesByStatus.get(status) ?? new Map();
+}
+
+/**
+ * Renames of which only one side is in `files`, as git-cl notes them: a
+ * commit of just these paths would commit only the addition or the deletion.
+ * Returns the paths that are missing.
+ */
+export function findSplitRenames(files: readonly string[], status: ReadonlyMap<string, string>): { present: string; missing: string }[] {
+	const set = new Set(files);
+	const split: { present: string; missing: string }[] = [];
+	for (const [newPath, oldPath] of getRenames(status)) {
+		if (set.has(newPath) !== set.has(oldPath)) {
+			split.push(set.has(newPath) ? { present: newPath, missing: oldPath } : { present: oldPath, missing: newPath });
+		}
+	}
+	return split;
+}
 
 /**
  * True if `filePath` is in the status only as the old path of a staged
@@ -533,6 +560,11 @@ export async function applyStashedChangelist(
 		unfiltered = true;
 	}
 
+	// Git refuses to apply onto unmerged entries; say so rather than mistake them for new conflicts
+	if (await hasUnmergedEntries(gitRoot)) {
+		return { outcome: 'failed', message: 'The index has unresolved merge conflicts. Resolve them first.' };
+	}
+
 	// Files staged before applying (only possible when forced) keep their index entry
 	let alreadyStaged = new Set<string>();
 	try {
@@ -545,7 +577,7 @@ export async function applyStashedChangelist(
 	try {
 		await execGit(['stash', 'apply', toApply], gitRoot);
 	} catch (e: unknown) {
-		// Git refuses to apply onto unmerged entries, so any there now come from this apply
+		// There were none before, so any unmerged entries now come from this apply
 		if (await hasUnmergedEntries(gitRoot)) {
 			return { outcome: 'conflict', unfiltered };
 		}

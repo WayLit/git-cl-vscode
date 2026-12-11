@@ -23,6 +23,7 @@ import {
 	stashEntryMatches,
 	isRenameSource,
 	parseGitStatus,
+	findSplitRenames,
 	NO_PRUNE_ENV,
 } from './gitUtils';
 
@@ -142,6 +143,15 @@ describe('getGitStatus', () => {
 		expect(isRenameSource(new Map([['old.ts', 'D ']]), 'old.ts')).toBe(false);
 		// An old path that is also listed on its own is a real change
 		expect(isRenameSource(parseGitStatus('RM new.ts\0old.ts\0?? old.ts\0'), 'old.ts')).toBe(false);
+	});
+
+	it('finds renames of which only one side is being committed', () => {
+		const status = parseGitStatus('R  new.ts\0old.ts\0R  b2.ts\0b1.ts\0 M x.ts\0');
+		expect(findSplitRenames(['new.ts', 'old.ts', 'x.ts', 'b1.ts', 'b2.ts'], status)).toEqual([]);
+		expect(findSplitRenames(['new.ts', 'b1.ts'], status)).toEqual([
+			{ present: 'new.ts', missing: 'old.ts' },
+			{ present: 'b1.ts', missing: 'b2.ts' },
+		]);
 	});
 
 	it('does not record the source of a copy, and keeps a real status of the old path', async () => {

@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
-import { getGitRoot, getGitDir, getGitCommonDir, getGitStatus, gitAdd, gitReset, gitCommit, gitCheckout, gitStashPush, getCurrentBranch, gitCheckoutBranch, gitBranchExists, gitCheckoutExistingBranch, findStashEntry, findOrphanedStashes, applyStashedChangelist, isRenameSource } from './gitUtils';
+import { getGitRoot, getGitDir, getGitCommonDir, getGitStatus, gitAdd, gitReset, gitCommit, gitCheckout, gitStashPush, getCurrentBranch, gitCheckoutBranch, gitBranchExists, gitCheckoutExistingBranch, findStashEntry, findOrphanedStashes, applyStashedChangelist, isRenameSource, findSplitRenames } from './gitUtils';
 import { ChangelistTreeDataProvider, TreeNode, ViewMode } from './changelistTreeProvider';
 import { findStaleEntries, validateChangelistName } from './changelistStore';
 import { FileCategories, StashMetadata, describeStashOrigin } from './stashStore';
@@ -550,6 +550,24 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 					`git-cl: No tracked files to commit in changelist "${name}".`
 				);
 				return;
+			}
+
+			// Only the changelist's paths are committed, so a staged rename with
+			// one side elsewhere would be committed as just an addition or deletion
+			const split = findSplitRenames(trackedFiles, gitStatusMap);
+			if (split.length > 0) {
+				const shown = split.slice(0, 3).map(({ present, missing }) => `${present} ↔ ${missing}`).join(', ');
+				const answer = await vscode.window.showWarningMessage(
+					`${split.length} staged rename(s) have only one side in changelist "${name}": ${shown}${split.length > 3 ? ', ...' : ''}. Committing only one side commits just the addition or the deletion.`,
+					{ modal: true },
+					'Include Both Sides',
+					'Commit Anyway'
+				);
+				if (answer === 'Include Both Sides') {
+					trackedFiles.push(...split.map(({ missing }) => missing));
+				} else if (answer !== 'Commit Anyway') {
+					return;
+				}
 			}
 
 			// Get commit message via input box
@@ -1524,6 +1542,12 @@ async function unstashSingleChangelist(
 
 	if (!metadata) {
 		vscode.window.showErrorMessage(`git-cl: No stash found for changelist "${name}".`);
+		return 'failed';
+	}
+	// Checked before anything changes: the changelist could not be restored afterwards
+	const nameError = validateChangelistName(name);
+	if (nameError) {
+		vscode.window.showErrorMessage(`git-cl: Cannot unstash "${name}": ${nameError}.`);
 		return 'failed';
 	}
 

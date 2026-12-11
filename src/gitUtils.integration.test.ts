@@ -234,6 +234,22 @@ describe('applyStashedChangelist', () => {
 		expect(git('stash', 'list')).toContain('git-cl-stash:one:');
 	});
 
+	it('refuses, changing nothing, when the index already has merge conflicts', async () => {
+		write('a.txt', 'mine\n');
+		const { commit } = await stash('one', ['a.txt']);
+		git('checkout', '-q', '-b', 'other');
+		write('b.txt', 'other\n');
+		git('commit', '-q', '-am', 'other');
+		git('checkout', '-q', 'main');
+		write('b.txt', 'main\n');
+		git('commit', '-q', '-am', 'main');
+		try { git('merge', '-q', 'other'); } catch { /* conflict expected */ }
+
+		const result = await applyStashedChangelist(commit, ['a.txt'], [], repo);
+		expect(result.outcome).toBe('failed');
+		expect(git('stash', 'list')).toContain('git-cl-stash:one:');
+	});
+
 	it('drops its own stash even after another stash was pushed on top', async () => {
 		write('a.txt', 'mine\n');
 		const { commit } = await stash('one', ['a.txt']);
