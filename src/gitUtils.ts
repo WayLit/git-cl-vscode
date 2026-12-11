@@ -54,6 +54,8 @@ function execGit(args: string[], cwd: string, options: ExecOptions = {}): Promis
 			resolve(stdout);
 		});
 		if (options.input !== undefined) {
+			// Git may exit before reading it all (EPIPE): a failure, not a crash
+			child.stdin?.on('error', e => reject(new GitError(`git ${args[0]} failed: could not write its input (${e.message})`, '')));
 			child.stdin?.end(options.input);
 		}
 	});

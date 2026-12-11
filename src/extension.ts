@@ -1774,11 +1774,16 @@ async function unstashSingleChangelist(
 	return conflicted ? 'conflict' : 'ok';
 }
 
-/** Whether a path exists in the work tree, a dangling symlink included. */
+/**
+ * Whether a path exists in the work tree with exactly this spelling, a
+ * dangling symlink included. On a case-insensitive file system the old name
+ * of a case-only rename (foo.ts → Foo.ts) would otherwise find the new file.
+ */
 function pathExists(gitRoot: string, file: string): boolean {
+	const full = path.join(gitRoot, file);
 	try {
-		fs.lstatSync(path.join(gitRoot, file));
-		return true;
+		fs.lstatSync(full);
+		return fs.readdirSync(path.dirname(full)).includes(path.basename(full));
 	} catch {
 		return false;
 	}

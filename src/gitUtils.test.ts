@@ -542,7 +542,7 @@ describe('dropStashCommit', () => {
 			calls.push(args as string[]);
 			const key = (args as string[]).slice(0, 2).join(' ');
 			(callback as Function)(null, answers[key] ?? answers[(args as string[])[0]] ?? '', '');
-			return { stdin: { end: vi.fn() } } as any;
+			return { stdin: { end: vi.fn(), on: vi.fn() } } as any;
 		});
 		return calls;
 	}
