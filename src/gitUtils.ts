@@ -590,7 +590,11 @@ export type ApplyStashResult =
 		stashKept: boolean;
 		dropFailed: boolean;
 	}
-	| { outcome: 'conflict'; unfiltered: boolean }
+	/**
+	 * Applied with conflicts, or (with `partial`, Git's error) only in part:
+	 * either way the work tree changed, and the stash is kept.
+	 */
+	| { outcome: 'conflict'; unfiltered: boolean; partial?: string }
 	| { outcome: 'failed'; message: string };
 
 /**
@@ -653,6 +657,8 @@ export async function applyStashedChangelist(
 		// No HEAD yet, or similar: nothing can be staged against it
 	}
 
+	const workTreeState = () => execGit(['status', '--porcelain', '-z', '--untracked-files=all'], gitRoot).catch(() => undefined);
+	const before = await workTreeState();
 	try {
 		await execGit(['stash', 'apply', toApply], gitRoot);
 	} catch (e: unknown) {
@@ -660,7 +666,13 @@ export async function applyStashedChangelist(
 		if (await hasUnmergedEntries(gitRoot)) {
 			return { outcome: 'conflict', unfiltered };
 		}
-		return { outcome: 'failed', message: e instanceof Error ? e.message : String(e) };
+		const message = e instanceof Error ? e.message : String(e);
+		// Git applies tracked changes before it fails on an untracked file in the way
+		const after = await workTreeState();
+		if (before === undefined || after === undefined || before !== after) {
+			return { outcome: 'conflict', unfiltered, partial: message };
+		}
+		return { outcome: 'failed', message };
 	}
 
 	let notRestored: string[] = [];

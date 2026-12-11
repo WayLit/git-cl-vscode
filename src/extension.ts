@@ -595,7 +595,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			const message = input.trim();
 
 			// Checked again: the old path may have been recreated while the prompt was open
-			const recreatedNow = oldPathsAdded.find(p => pathExists(gitRoot, p));
+			const recreatedNow = trackedFiles.find(p => (oldPathsAdded.includes(p) || isRenameSource(gitStatusMap, p)) && pathExists(gitRoot, p));
 			if (recreatedNow !== undefined) {
 				vscode.window.showErrorMessage(
 					`git-cl: "${recreatedNow}" was recreated, so committing it would not commit the rename's deletion. Nothing was committed.`
@@ -1696,7 +1696,9 @@ async function unstashSingleChangelist(
 		// again would apply them twice, so the changelist is restored below and
 		// the stash is kept in case it is needed.
 		vscode.window.showWarningMessage(
-			`git-cl: Unstashed changelist "${name}" with conflicts. Resolve them in the working tree; the stash is kept as ${stashRef}.`
+			(result.partial
+				? `git-cl: Changelist "${name}" was only partly unstashed (${result.partial.trim()}). Check the working tree; the stash is kept as ${stashRef}.`
+				: `git-cl: Unstashed changelist "${name}" with conflicts. Resolve them in the working tree; the stash is kept as ${stashRef}.`)
 				+ (result.unfiltered ? ' It could not be limited to this changelist\'s files, so changes of other files may have come back too.' : '')
 		);
 	} else {

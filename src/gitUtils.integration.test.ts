@@ -301,6 +301,17 @@ describe('applyStashedChangelist', () => {
 		expect(await findStashEntryUnambiguous({ stash_commit: second.commit }, 'one', repo)).toMatchObject({ commit: second.commit });
 	});
 
+	it('reports a stash applied only in part, keeping it', async () => {
+		write('a.txt', 'mine\n');
+		write('u.txt', 'stashed\n');
+		const { commit } = await stash('one', ['a.txt', 'u.txt'], true);
+		write('u.txt', 'in the way\n');
+		const result = await applyStashedChangelist(commit, ['a.txt', 'u.txt'], ['u.txt'], repo);
+		expect(result).toMatchObject({ outcome: 'conflict', partial: expect.any(String) });
+		expect(read('a.txt')).toBe('mine\n');
+		expect(git('stash', 'list')).toContain('git-cl-stash:one:');
+	});
+
 	it('refuses, keeping it, a stash with no changes to the given files', async () => {
 		write('a.txt', 'mine\n');
 		const { commit } = await stash('one', ['a.txt']);
