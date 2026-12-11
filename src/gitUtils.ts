@@ -237,9 +237,33 @@ export async function gitCommit(files: string[], message: string, gitRoot: strin
 	if (!message || message.trim().length === 0) {
 		throw new Error('Commit message cannot be empty');
 	}
-	await execGit(['commit', '-m', message, '--', ...literalPathspecs(files)], gitRoot, {
-		env: { ...process.env, [NO_PRUNE_ENV]: '1' },
-	});
+	const env = { ...process.env, [NO_PRUNE_ENV]: '1' };
+	try {
+		await execGit(['commit', '-m', message, '--', ...literalPathspecs(files)], gitRoot, { env });
+	} catch (e: unknown) {
+		// Git refuses a commit of some paths while a merge or cherry-pick is in
+		// progress. Its commit must take the whole index: allowed only if the
+		// changelist holds every change, so nothing else is committed with it.
+		const inProgress = await Promise.all(['MERGE_HEAD', 'CHERRY_PICK_HEAD'].map(
+			ref => revParse(ref, gitRoot)));
+		if (inProgress.every(r => r === undefined)) {
+			throw e;
+		}
+		const status = await getGitStatus(gitRoot);
+		const inFiles = new Set(files);
+		const outside = [...status.keys()].filter(p => !inFiles.has(p) && status.get(p) !== '??');
+		if (outside.length > 0) {
+			throw new Error(
+				`A merge or cherry-pick is in progress, so the commit must include all changes, also outside the changelist: ${outside.slice(0, 5).join(', ')}${outside.length > 5 ? ', ...' : ''}. Finish it with git commit.`
+			);
+		}
+		// The old path of a staged rename is staged already and no longer exists
+		const toAdd = files.filter(f => !isRenameSource(status, f));
+		if (toAdd.length > 0) {
+			await execGit(['add', '--', ...literalPathspecs(toAdd)], gitRoot);
+		}
+		await execGit(['commit', '-m', message], gitRoot, { env });
+	}
 }
 
 /**
@@ -395,9 +419,6 @@ export async function stashCommitForFiles(stashRef: string, files: readonly stri
 	}
 	const untrackedCommit = await revParse(`${stashRef}^3`, gitRoot);
 
-	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-cl-index-'));
-	const env = { ...process.env, GIT_INDEX_FILE: path.join(tmpDir, 'index') };
-
 	const listTree = async (commit: string) => {
 		const listing = await execGit(['ls-tree', '-r', '-z', commit, '--', ...literalPathspecs(files)], gitRoot);
 		// Each entry is "<mode> <type> <hash>\t<path>"
@@ -407,7 +428,11 @@ export async function stashCommitForFiles(stashRef: string, files: readonly stri
 			return { mode, hash, path: e.substring(tab + 1) };
 		});
 	};
+	// Listed before the temporary index exists, which the finally below removes
 	const basePaths = (await listTree(base)).map(e => e.path);
+
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-cl-index-'));
+	const env = { ...process.env, GIT_INDEX_FILE: path.join(tmpDir, 'index') };
 
 	const treeWithFiles = async (commit: string): Promise<string> => {
 		// Start from the base commit and take only the given files from `commit`

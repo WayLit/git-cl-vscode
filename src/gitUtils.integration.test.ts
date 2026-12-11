@@ -97,6 +97,31 @@ describe('gitCommit against git', () => {
 		expect(git('show', '--name-only', '--format=', 'HEAD').trim()).toBe('a.txt');
 		expect((await getGitStatus(repo)).get('b.txt')).toBe('M ');
 	});
+
+	function startConflictedMerge(): void {
+		git('checkout', '-q', '-b', 'other');
+		write('a.txt', 'other\n');
+		git('commit', '-q', '-am', 'other');
+		git('checkout', '-q', 'main');
+		write('a.txt', 'main\n');
+		git('commit', '-q', '-am', 'main');
+		try { git('merge', '-q', 'other'); } catch { /* conflict expected */ }
+		write('a.txt', 'resolved\n');
+	}
+
+	it('completes a resolved merge when the changelist holds every change', async () => {
+		startConflictedMerge();
+		await gitCommit(['a.txt'], 'merge', repo);
+		expect(git('rev-list', '--parents', '-n', '1', 'HEAD').trim().split(' ')).toHaveLength(3);
+		expect(read('a.txt')).toBe('resolved\n');
+	});
+
+	it('refuses a merge commit that would take changes outside the changelist', async () => {
+		startConflictedMerge();
+		write('b.txt', 'unrelated\n');
+		await expect(gitCommit(['a.txt'], 'merge', repo)).rejects.toThrow(/b\.txt/);
+		expect(git('rev-parse', '-q', '--verify', 'MERGE_HEAD').trim()).not.toBe('');
+	});
 });
 
 describe('findStashRef and findOrphanedStashes', () => {
