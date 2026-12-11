@@ -251,6 +251,41 @@ describe('applyStashedChangelist', () => {
 		expect(git('stash', 'list')).toContain('git-cl-stash:one:');
 	});
 
+	it('refuses a record without files, which would otherwise cover the whole stash', async () => {
+		write('a.txt', 'mine\n');
+		const { commit } = await stash('one', ['a.txt']);
+		const result = await applyStashedChangelist(commit, [], [], repo);
+		expect(result.outcome).toBe('failed');
+		expect(read('a.txt')).toBe('a\n');
+	});
+
+	it('only unstages "untracked" paths that belong to the changelist', async () => {
+		write('a.txt', 'mine\n');
+		const { commit } = await stash('one', ['a.txt']);
+		write('b.txt', 'staged by the user\n');
+		git('add', 'b.txt');
+		const result = await applyStashedChangelist(commit, ['a.txt'], ['b.txt'], repo);
+		expect(result.outcome).toBe('applied');
+		expect((await getGitStatus(repo)).get('b.txt')).toBe('M ');
+	});
+
+	it('restores a deletion under a directory listed in the record', async () => {
+		fs.mkdirSync(path.join(repo, 'dir'));
+		write('dir/gone.txt', 'x\n');
+		write('dir/kept.txt', 'y\n');
+		git('add', '.');
+		git('commit', '-q', '-m', 'dir');
+		fs.rmSync(path.join(repo, 'dir/gone.txt'));
+		write('dir/kept.txt', 'changed\n');
+		write('a.txt', 'other\n');
+		const { commit } = await stash('one', ['dir/gone.txt', 'dir/kept.txt', 'a.txt']);
+		const result = await applyStashedChangelist(commit, ['dir/'], [], repo);
+		expect(result.outcome).toBe('applied');
+		expect(fs.existsSync(path.join(repo, 'dir/gone.txt'))).toBe(false);
+		expect(read('dir/kept.txt')).toBe('changed\n');
+		expect(read('a.txt')).toBe('a\n');
+	});
+
 	it('leaves the stash for the caller to drop with drop: false', async () => {
 		write('a.txt', 'mine\n');
 		const { commit } = await stash('one', ['a.txt']);

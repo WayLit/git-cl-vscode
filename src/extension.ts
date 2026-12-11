@@ -1006,6 +1006,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
 			// Unstash the target changelist only
 			const unstashResult = await unstashSingleChangelist(scmProvider, name, gitRoot, true);
+			if (unstashResult === 'metadata-failed') {
+				// The changes are back on the new branch; switching back would take them along
+				await scmProvider.refresh();
+				vscode.window.showErrorMessage(
+					`git-cl: Created branch "${branchName}" and restored the changes of "${name}", but its changelist could not be saved. See the message above.`
+				);
+				return;
+			}
 			if (unstashResult === 'conflict') {
 				// The working tree has conflicts, so switching back is not possible;
 				// the other changelists stay stashed for the user to unstash later
@@ -1530,15 +1538,17 @@ async function pickStashedChangelistForAction(
  * apply it, and restore the changelist to cl.json.
  * If force is true, skip branch and conflict checks.
  * Returns 'ok' on success; 'conflict' if the changes were applied with
- * conflicts (the changelist is restored, the stash kept); 'failed' if
- * nothing changed. Errors and warnings are shown to the user.
+ * conflicts (the changelist is restored, the stash kept); 'metadata-failed'
+ * if the changes were applied but the metadata could not be updated (the
+ * stash is kept); 'failed' if nothing changed. Errors and warnings are
+ * shown to the user.
  */
 async function unstashSingleChangelist(
 	scmProvider: ChangelistTreeDataProvider,
 	name: string,
 	gitRoot: string,
 	force: boolean
-): Promise<'ok' | 'conflict' | 'failed'> {
+): Promise<'ok' | 'conflict' | 'metadata-failed' | 'failed'> {
 	const stashStore = scmProvider.getStashStore();
 	stashStore.load();
 	const metadata = stashStore.getStash(name);
@@ -1679,14 +1689,14 @@ async function unstashSingleChangelist(
 		vscode.window.showErrorMessage(
 			`git-cl: Your changes for "${name}" are back, but the changelist could not be restored (${msg}). The stash is kept as ${stashRef}.`
 		);
-		return 'failed';
+		return 'metadata-failed';
 	}
 	try {
 		stashStore.save();
 	} catch (e: unknown) {
 		const msg = e instanceof Error ? e.message : String(e);
 		vscode.window.showErrorMessage(`git-cl: Your changes for "${name}" are back, but stash metadata could not be updated (${msg}). The stash is kept as ${stashRef}.`);
-		return 'failed';
+		return 'metadata-failed';
 	}
 	try {
 		store.save();
@@ -1698,7 +1708,7 @@ async function unstashSingleChangelist(
 		} catch { /* best effort */ }
 		const msg = e instanceof Error ? e.message : String(e);
 		vscode.window.showErrorMessage(`git-cl: Your changes for "${name}" are back, but the changelist could not be saved (${msg}). The stash is kept as ${stashRef}.`);
-		return 'failed';
+		return 'metadata-failed';
 	}
 
 	// Metadata is updated: now the stash can go, unless it must be kept

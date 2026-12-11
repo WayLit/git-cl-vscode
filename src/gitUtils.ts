@@ -384,18 +384,24 @@ export async function stashCommitForFiles(stashRef: string, files: readonly stri
 	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-cl-index-'));
 	const env = { ...process.env, GIT_INDEX_FILE: path.join(tmpDir, 'index') };
 
-	const treeWithFiles = async (commit: string): Promise<string> => {
-		// Start from the base commit and take only the given files from `commit`
-		await execGit(['read-tree', base], gitRoot, { env });
+	const listTree = async (commit: string) => {
 		const listing = await execGit(['ls-tree', '-r', '-z', commit, '--', ...literalPathspecs(files)], gitRoot);
 		// Each entry is "<mode> <type> <hash>\t<path>"
-		const entries = listing.split('\0').filter(Boolean).map(e => {
+		return listing.split('\0').filter(Boolean).map(e => {
 			const tab = e.indexOf('\t');
 			const [mode, , hash] = e.substring(0, tab).split(' ');
 			return { mode, hash, path: e.substring(tab + 1) };
 		});
+	};
+	const basePaths = (await listTree(base)).map(e => e.path);
+
+	const treeWithFiles = async (commit: string): Promise<string> => {
+		// Start from the base commit and take only the given files from `commit`
+		await execGit(['read-tree', base], gitRoot, { env });
+		const entries = await listTree(commit);
 		const present = new Set(entries.map(e => e.path));
-		const absent = files.filter(f => !present.has(f));
+		// Removed: listed paths, and (for a listed directory) base files under it, missing from `commit`
+		const absent = [...new Set([...files, ...basePaths])].filter(f => !present.has(f));
 		if (absent.length > 0) {
 			await execGit(['update-index', '--force-remove', '-z', '--stdin'], gitRoot, {
 				env, input: absent.map(f => f + '\0').join(''),
@@ -567,6 +573,13 @@ export async function applyStashedChangelist(
 	gitRoot: string,
 	{ drop = true }: { drop?: boolean } = {},
 ): Promise<ApplyStashResult> {
+	// With no paths, the path-limited Git calls below would cover everything
+	if (files.length === 0) {
+		return { outcome: 'failed', message: 'The stash record lists no files.' };
+	}
+	// Only paths of the changelist are ever unstaged
+	const inFiles = new Set(files);
+	untrackedFiles = untrackedFiles.filter(f => inFiles.has(f));
 	let toApply: string;
 	let unfiltered = false;
 	try {
