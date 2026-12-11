@@ -376,6 +376,19 @@ describe('applyStashedChangelist', () => {
 		expect(status.get('dir/mine.txt')).toBe('AM');
 	});
 
+	// Only Git versions that honor stash.index (newer than 2.43) can tell the difference
+	it('restores the index itself even with stash.index set', async () => {
+		write('a.txt', 'mine\n');
+		const { commit } = await stash('one', ['a.txt']);
+		write('b.txt', 'staged by the user\n');
+		git('add', 'b.txt');
+		write('b.txt', 'staged, then edited\n');
+		git('config', 'stash.index', 'true');
+		const result = await applyStashedChangelist(commit, ['a.txt'], [], repo);
+		expect(result.outcome).toBe('applied');
+		expect((await getGitStatus(repo)).get('a.txt')).toBe(' M');
+	});
+
 	it('filters the stash without a configured Git identity', async () => {
 		write('a.txt', 'mine\n');
 		write('b.txt', 'other\n');

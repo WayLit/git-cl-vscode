@@ -820,7 +820,8 @@ export async function applyStashedChangelist(
 	const workTreeState = () => execGit(['status', '--porcelain', '-z', '--untracked-files=all'], gitRoot).catch(() => undefined);
 	const before = await workTreeState();
 	try {
-		await execGit(['stash', 'apply', toApply], gitRoot);
+		// stash.index=true would make this an apply --index; the index is restored below
+		await execGit(['-c', 'stash.index=false', 'stash', 'apply', toApply], gitRoot);
 	} catch (e: unknown) {
 		// There were none before, so any unmerged entries now come from this apply
 		if (await hasUnmergedEntries(gitRoot)) {

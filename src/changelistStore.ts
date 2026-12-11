@@ -58,7 +58,8 @@ export function sanitizeFilePath(filePath: string, gitRoot: string): string {
 	const normalized = path.normalize(filePath);
 
 	// Reject path traversal
-	if (normalized.startsWith('..') || normalized.includes(`${path.sep}..${path.sep}`) || normalized.endsWith(`${path.sep}..`)) {
+	// ".." as a path component, not as the start of a name such as "..config"
+	if (normalized === '..' || normalized.startsWith(`..${path.sep}`) || normalized.includes(`${path.sep}..${path.sep}`) || normalized.endsWith(`${path.sep}..`)) {
 		throw new Error(`Path traversal is not allowed: ${filePath}`);
 	}
 

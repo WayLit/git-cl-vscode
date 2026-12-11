@@ -103,6 +103,12 @@ describe('validateChangelistName', () => {
 describe('sanitizeFilePath', () => {
 	const gitRoot = '/home/user/project';
 
+	it('accepts names that merely start with two dots', () => {
+		expect(sanitizeFilePath('..config', '/repo')).toBe('..config');
+		expect(sanitizeFilePath('dir/..env', '/repo')).toBe('dir/..env');
+		expect(() => sanitizeFilePath('../x', '/repo')).toThrow(/traversal/);
+	});
+
 	it('accepts valid relative paths', () => {
 		expect(sanitizeFilePath('src/main.ts', gitRoot)).toBe('src/main.ts');
 		expect(sanitizeFilePath('README.md', gitRoot)).toBe('README.md');
