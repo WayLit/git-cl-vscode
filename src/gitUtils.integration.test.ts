@@ -301,6 +301,39 @@ describe('applyStashedChangelist', () => {
 		expect(await findStashEntryUnambiguous({ stash_commit: second.commit }, 'one', repo)).toMatchObject({ commit: second.commit });
 	});
 
+	it('keeps a stash that also changes files outside the record', async () => {
+		write('a.txt', 'mine\n');
+		write('b.txt', 'other\n');
+		const { commit } = await stash('one', ['a.txt', 'b.txt']);
+		const result = await applyStashedChangelist(commit, ['a.txt'], [], repo);
+		expect(result).toMatchObject({ outcome: 'applied', otherFiles: ['b.txt'], stashKept: true });
+		expect(read('a.txt')).toBe('mine\n');
+		expect(read('b.txt')).toBe('b\n');
+		expect(git('stash', 'list')).toContain('git-cl-stash:one:');
+	});
+
+	it('filters the stash without a configured Git identity', async () => {
+		write('a.txt', 'mine\n');
+		write('b.txt', 'other\n');
+		const { commit } = await stash('one', ['a.txt', 'b.txt']);
+		git('config', '--unset', 'user.name');
+		git('config', '--unset', 'user.email');
+		git('config', 'user.useConfigOnly', 'true');
+		const saved = { ...process.env };
+		process.env.GIT_CONFIG_GLOBAL = '/dev/null';
+		process.env.GIT_CONFIG_NOSYSTEM = '1';
+		for (const k of ['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'EMAIL']) {
+			delete process.env[k];
+		}
+		try {
+			const result = await applyStashedChangelist(commit, ['a.txt'], [], repo);
+			expect(result).toMatchObject({ outcome: 'applied', unfiltered: false });
+			expect(read('b.txt')).toBe('b\n');
+		} finally {
+			process.env = saved;
+		}
+	});
+
 	it('reports a stash applied only in part, keeping it', async () => {
 		write('a.txt', 'mine\n');
 		write('u.txt', 'stashed\n');

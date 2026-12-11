@@ -1659,13 +1659,17 @@ async function unstashSingleChangelist(
 
 	// Find the stash: by its commit hash, else by its message
 	const found = await findStashEntryUnambiguous(metadata, name, gitRoot);
+	// A record with neither commit nor message is matched by name alone,
+	// which another worktree's stash shares: confirm even a single match
+	const byNameOnly = !metadata.stash_commit && !metadata.stash_message;
+	const candidates = found && 'ambiguous' in found ? found.ambiguous : found && byNameOnly ? [found] : undefined;
 	let stashEntry = found && 'ambiguous' in found ? undefined : found;
-	if (found && 'ambiguous' in found) {
+	if (candidates) {
 		// The record predates stash_commit; let the user say which stash is its own
 		const picked = await vscode.window.showQuickPick(
-			found.ambiguous.map(entry => ({ label: entry.ref, description: entry.message, entry })),
+			candidates.map(entry => ({ label: entry.ref, description: entry.message, entry })),
 			{
-				title: `Several git stashes match changelist "${name}"`,
+				title: `Its record does not say which git stash belongs to changelist "${name}"`,
 				placeHolder: 'Pick the stash of this changelist (others may belong to another worktree)',
 			}
 		);
@@ -1702,6 +1706,11 @@ async function unstashSingleChangelist(
 				+ (result.unfiltered ? ' It could not be limited to this changelist\'s files, so changes of other files may have come back too.' : '')
 		);
 	} else {
+		if (result.otherFiles.length > 0) {
+			vscode.window.showWarningMessage(
+				`git-cl: The stash of "${name}" also holds changes to files outside the changelist, which were not restored. The stash is kept as ${stashRef}.`
+			);
+		}
 		if (result.notRestored.length > 0) {
 			vscode.window.showWarningMessage(
 				`git-cl: These files were changed or staged since they were stashed; their staged changes from the stash are now unstaged: ${result.notRestored.join(', ')}. The stash is kept as ${stashRef} in case you need the staged version.`

@@ -443,8 +443,20 @@ export async function stashCommitForFiles(stashRef: string, files: readonly stri
 		return stashRef;
 	}
 
+	// commit-tree needs an identity; git stash has a fallback, so stashing
+	// works without one and filtering must too
+	let identityEnv: NodeJS.ProcessEnv | undefined;
+	try {
+		await execGit(['var', 'GIT_COMMITTER_IDENT'], gitRoot);
+	} catch {
+		identityEnv = {
+			...process.env,
+			GIT_AUTHOR_NAME: 'git stash', GIT_AUTHOR_EMAIL: 'git@stash',
+			GIT_COMMITTER_NAME: 'git stash', GIT_COMMITTER_EMAIL: 'git@stash',
+		};
+	}
 	const commitTree = async (tree: string, parents: string[], message: string): Promise<string> =>
-		(await execGit(['commit-tree', tree, ...parents.flatMap(p => ['-p', p]), '-m', message], gitRoot)).trim();
+		(await execGit(['commit-tree', tree, ...parents.flatMap(p => ['-p', p]), '-m', message], gitRoot, { env: identityEnv })).trim();
 
 	const newIndex = await commitTree(indexTree, [base], 'git-cl: index of changelist');
 	const parents = [base, newIndex, ...(untrackedCommit ? [untrackedCommit] : [])];
@@ -523,6 +535,19 @@ export async function restoreIndexFromStash(
 	return notRestored;
 }
 
+/** Paths a stash changes outside the given files (and directories): in the work tree, the index or untracked. */
+async function stashPathsOutside(stashCommit: string, files: readonly string[], gitRoot: string): Promise<string[]> {
+	const names = async (args: string[]) => (await execGit(args, gitRoot)).split('\0').filter(Boolean);
+	const paths = new Set([
+		...await names(['diff', '--name-only', '-z', '--no-renames', `${stashCommit}^1`, stashCommit]),
+		...await names(['diff', '--name-only', '-z', '--no-renames', `${stashCommit}^1`, `${stashCommit}^2`]),
+		...(await revParse(`${stashCommit}^3`, gitRoot) !== undefined
+			? await names(['ls-tree', '-r', '-z', '--name-only', `${stashCommit}^3`]) : []),
+	]);
+	const inFiles = (p: string) => files.some(f => p === f || p.startsWith(f.endsWith('/') ? f : f + '/'));
+	return [...paths].filter(p => !inFiles(p));
+}
+
 /** Whether a stash changes any of the given paths: in the work tree, the index or as untracked files. */
 async function stashTouchesFiles(stashCommit: string, files: readonly string[], gitRoot: string): Promise<boolean> {
 	const spec = ['--', ...literalPathspecs(files)];
@@ -583,6 +608,8 @@ export type ApplyStashResult =
 		indexRestoreFailed: boolean;
 		/** The stash could not be limited to the changelist's files and was applied whole */
 		unfiltered: boolean;
+		/** Files outside the changelist that the stash also changes (not restored; the stash is kept) */
+		otherFiles: string[];
 		/**
 		 * The stash was not dropped: its staged version of some files was not
 		 * restored and may hold the only copy of those edits.
@@ -683,11 +710,18 @@ export async function applyStashedChangelist(
 		indexRestoreFailed = true;
 	}
 
-	// Keep the stash if its staged version of a file was not restored: edits
-	// that were only staged (and changed again in the working tree) are only there
-	const stashKept = notRestored.length > 0 || indexRestoreFailed;
+	// Keep the stash if it holds changes that were not restored: the staged
+	// version of a file (edits that were only staged and changed again in the
+	// working tree), or changes to files outside the record
+	let otherFiles: string[] = [];
+	try {
+		otherFiles = unfiltered ? [] : await stashPathsOutside(stashCommit, files, gitRoot);
+	} catch {
+		otherFiles = ['(could not be listed)'];
+	}
+	const stashKept = notRestored.length > 0 || indexRestoreFailed || otherFiles.length > 0;
 	const dropFailed = drop && !stashKept && !await dropStashCommit(stashCommit, gitRoot);
-	return { outcome: 'applied', notRestored, indexRestoreFailed, unfiltered, stashKept, dropFailed };
+	return { outcome: 'applied', notRestored, indexRestoreFailed, unfiltered, otherFiles, stashKept, dropFailed };
 }
 
 /**
