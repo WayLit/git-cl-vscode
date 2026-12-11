@@ -1403,6 +1403,16 @@ async function stashSingleChangelist(
 		return false;
 	}
 
+	// Git checks each path against the index, where the old path of a staged
+	// rename no longer is, so the stash would fail (git-cl's too)
+	const renameSource = stashableFiles.find(f => isRenameSource(gitStatusMap, f));
+	if (renameSource !== undefined) {
+		vscode.window.showErrorMessage(
+			`git-cl: Cannot stash changelist "${name}": "${renameSource}" is the old path of a staged rename, which git stash cannot save by path. Commit the rename, or unstage it, first.`
+		);
+		return false;
+	}
+
 	// Create stash
 	const timestamp = new Date().toISOString();
 	const stashMessage = `git-cl-stash:${name}:${timestamp}`;

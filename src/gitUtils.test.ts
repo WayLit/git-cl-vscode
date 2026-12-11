@@ -24,6 +24,7 @@ import {
 	isRenameSource,
 	parseGitStatus,
 	findSplitRenames,
+	dropStashCommit,
 	NO_PRUNE_ENV,
 } from './gitUtils';
 
@@ -527,5 +528,47 @@ describe('gitCheckoutExistingBranch', () => {
 			expect.objectContaining({ cwd: '/project' }),
 			expect.any(Function)
 		);
+	});
+});
+
+describe('dropStashCommit', () => {
+	const ours = 'a'.repeat(40);
+	const other = 'b'.repeat(40);
+
+	/** Answer each git call by its subcommand; record the calls. */
+	function mockGit(answers: Record<string, string>): string[][] {
+		const calls: string[][] = [];
+		mockedExecFile.mockImplementation((_cmd, args, _opts, callback) => {
+			calls.push(args as string[]);
+			const key = (args as string[]).slice(0, 2).join(' ');
+			(callback as Function)(null, answers[key] ?? answers[(args as string[])[0]] ?? '', '');
+			return { stdin: { end: vi.fn() } } as any;
+		});
+		return calls;
+	}
+
+	it('drops its stash when Git reports dropping that commit', async () => {
+		const calls = mockGit({
+			'stash list': `stash@{1}\0${ours}\0On main: git-cl-stash:one:t\n`,
+			'stash drop': `Dropped stash@{1} (${ours})\n`,
+		});
+		expect(await dropStashCommit(ours, '/repo')).toBe(true);
+		expect(calls.map(c => c[0] + ' ' + c[1])).toEqual(['stash list', 'stash drop']);
+	});
+
+	it('stores back a different stash dropped after the list shifted', async () => {
+		const calls = mockGit({
+			'stash list': `stash@{1}\0${ours}\0On main: git-cl-stash:one:t\n`,
+			'stash drop': `Dropped stash@{1} (${other})\n`,
+			show: 'On main: unrelated\n',
+		});
+		expect(await dropStashCommit(ours, '/repo')).toBe(false);
+		expect(calls[calls.length - 1]).toEqual(['stash', 'store', '--quiet', '-m', 'On main: unrelated', other]);
+	});
+
+	it('does nothing when its stash is no longer listed', async () => {
+		const calls = mockGit({ 'stash list': `stash@{0}\0${other}\0On main: x\n` });
+		expect(await dropStashCommit(ours, '/repo')).toBe(false);
+		expect(calls).toHaveLength(1);
 	});
 });

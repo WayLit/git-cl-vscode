@@ -331,16 +331,15 @@ export async function findStashEntry(record: StashIdentity, name: string, gitRoo
 }
 
 /**
- * Like findStashEntry, but for a record identified only by the name prefix
- * (no `stash_commit` or `stash_message`), 'ambiguous' if several stashes
- * match: a changelist of the same name may have been stashed in another
- * worktree, and taking the newest could apply and drop that one.
+ * Like findStashEntry, but for a record without `stash_commit`, 'ambiguous'
+ * if several stashes match: a changelist of the same name may have been
+ * stashed in another worktree (even with the same message), and taking the
+ * newest could apply and drop that one.
  */
 export async function findStashEntryUnambiguous(record: StashIdentity, name: string, gitRoot: string): Promise<StashEntry | 'ambiguous' | undefined> {
 	const entries = (await gitStashList(gitRoot) ?? []).filter(e => stashEntryMatches(e, record, name));
-	const byPrefixOnly = !(typeof record.stash_commit === 'string' && record.stash_commit)
-		&& !(typeof record.stash_message === 'string' && record.stash_message);
-	return byPrefixOnly && entries.length > 1 ? 'ambiguous' : entries[0];
+	const byCommit = typeof record.stash_commit === 'string' && record.stash_commit;
+	return !byCommit && new Set(entries.map(e => e.commit)).size > 1 ? 'ambiguous' : entries[0];
 }
 
 /** Find the current reference (e.g. "stash@{2}") of a stash record's stash. */
@@ -525,18 +524,32 @@ export async function restoreIndexFromStash(
 /**
  * Drop the stash with the given commit, if it is still in the stash list.
  * Returns false if it is not there or cannot be dropped.
+ *
+ * Git drops only by position (stash@{n}), which another worktree can shift
+ * between the lookup and the drop. So the commit Git reports as dropped is
+ * checked, and a different stash is stored back (at the top of the list).
  */
 export async function dropStashCommit(stashCommit: string, gitRoot: string): Promise<boolean> {
+	let output: string;
 	try {
 		const entry = (await gitStashList(gitRoot))?.find(e => e.commit === stashCommit);
 		if (!entry) {
 			return false;
 		}
-		await execGit(['stash', 'drop', '--quiet', entry.ref], gitRoot);
-		return true;
+		output = await execGit(['stash', 'drop', entry.ref], gitRoot);
 	} catch {
 		return false;
 	}
+	// "Dropped stash@{n} (<hash>)", also when the message is translated
+	const dropped = /\(([0-9a-f]{40,64})\)\s*$/.exec(output.trim())?.[1];
+	if (dropped === stashCommit) {
+		return true;
+	}
+	if (dropped) {
+		const subject = (await execGit(['show', '-s', '--format=%s', dropped], gitRoot)).trim();
+		await execGit(['stash', 'store', '--quiet', '-m', subject, dropped], gitRoot);
+	}
+	return false;
 }
 
 async function hasUnmergedEntries(gitRoot: string): Promise<boolean> {
