@@ -249,9 +249,12 @@ export async function gitCommit(files: string[], message: string, gitRoot: strin
 		if (inProgress.every(r => r === undefined)) {
 			throw e;
 		}
+		// Only staged content goes into a whole-index commit: check the index itself
+		// (git status may show a staged deletion as untracked when the file is back)
 		const status = await getGitStatus(gitRoot);
+		const staged = (await execGit(['diff', '--cached', '--name-only', '-z', '--no-renames'], gitRoot)).split('\0').filter(Boolean);
 		const inFiles = new Set(files);
-		const outside = [...status.keys()].filter(p => !inFiles.has(p) && status.get(p) !== '??');
+		const outside = staged.filter(p => !inFiles.has(p));
 		if (outside.length > 0) {
 			throw new Error(
 				`A merge or cherry-pick is in progress, so the commit must include all changes, also outside the changelist: ${outside.slice(0, 5).join(', ')}${outside.length > 5 ? ', ...' : ''}. Finish it with git commit.`

@@ -116,9 +116,10 @@ describe('gitCommit against git', () => {
 		expect(read('a.txt')).toBe('resolved\n');
 	});
 
-	it('refuses a merge commit that would take changes outside the changelist', async () => {
+	it('refuses a merge commit that would take staged changes outside the changelist', async () => {
 		startConflictedMerge();
-		write('b.txt', 'unrelated\n');
+		// Staged deletion, then recreated: status shows it as untracked too
+		git('rm', '-q', '--cached', 'b.txt');
 		await expect(gitCommit(['a.txt'], 'merge', repo)).rejects.toThrow(/b\.txt/);
 		expect(git('rev-parse', '-q', '--verify', 'MERGE_HEAD').trim()).not.toBe('');
 	});
