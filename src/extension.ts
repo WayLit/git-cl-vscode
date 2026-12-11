@@ -148,6 +148,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		const stashStore = scmProvider.getStashStore();
 		stashStore.load();
 
+		// Stash records whose Git stash was popped or dropped outside git-cl,
+		// as `git cl prune` removes them; each counts as one stale entry
+		const snapshot = { ...stashStore.getAll() };
+		const orphaned = await findOrphanedStashes(snapshot, gitRoot);
+
+		// Status last, so that the stale files are as fresh as possible when pruned
 		let gitStatusMap: Map<string, string>;
 		try {
 			gitStatusMap = await getGitStatus(gitRoot);
@@ -155,12 +161,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			vscode.window.showErrorMessage('git-cl: Failed to read git status.');
 			return;
 		}
-
 		const stale = findStaleEntries(store.getAll(), gitStatusMap);
-		// Stash records whose Git stash was popped or dropped outside git-cl,
-		// as `git cl prune` removes them; each counts as one stale entry
-		const snapshot = { ...stashStore.getAll() };
-		const orphaned = await findOrphanedStashes(snapshot, gitRoot);
 		const count = Object.values(stale).reduce((n, files) => n + files.length, 0) + orphaned.length;
 		if (count === 0) {
 			vscode.window.showInformationMessage('git-cl: Nothing to prune.');
@@ -1417,8 +1418,8 @@ async function stashSingleChangelist(
 		return false;
 	}
 
-	// Unstash checks paths with sanitizeFilePath; refuse now what it would refuse then
-	for (const f of stashableFiles) {
+	// Unstash checks the saved paths with sanitizeFilePath; refuse now what it would refuse then
+	for (const f of files) {
 		try {
 			sanitizeFilePath(f, gitRoot);
 		} catch (e: unknown) {
