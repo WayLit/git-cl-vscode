@@ -781,14 +781,14 @@ export async function applyStashedChangelist(
 			// Git applies the tracked part first: files it deletes are not in the way
 			const deleted = new Set((await execGit(['diff', '--name-only', '-z', '--no-renames', '--ignore-submodules=none',
 				'--diff-filter=D', `${toApply}^1`, toApply], gitRoot)).split('\0').filter(Boolean));
+			// Git removes a directory only when deleting its last tracked file: an
+			// empty directory (or one with other files) stays in the way
 			const allFilesDeleted = (dir: string): boolean => {
-				for (const entry of fs.readdirSync(path.join(gitRoot, dir), { withFileTypes: true })) {
+				const entries = fs.readdirSync(path.join(gitRoot, dir), { withFileTypes: true });
+				return entries.length > 0 && entries.every(entry => {
 					const rel = `${dir}/${entry.name}`;
-					if (entry.isDirectory() ? !allFilesDeleted(rel) : !deleted.has(rel)) {
-						return false;
-					}
-				}
-				return true;
+					return entry.isDirectory() ? allFilesDeleted(rel) : deleted.has(rel);
+				});
 			};
 			const inTheWay = untracked.filter(f => {
 				// The path itself, or a file where it needs a directory

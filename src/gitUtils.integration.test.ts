@@ -451,6 +451,16 @@ describe('applyStashedChangelist', () => {
 		expect(status.get('dir')).toBe('??');
 	});
 
+	it('refuses, changing nothing, when an empty directory is in the way of a stashed untracked file', async () => {
+		write('a.txt', 'mine\n');
+		write('u.txt', 'stashed\n');
+		const { commit } = await stash('one', ['a.txt', 'u.txt'], true);
+		fs.mkdirSync(path.join(repo, 'u.txt'));
+		const result = await applyStashedChangelist(commit, ['a.txt', 'u.txt'], ['u.txt'], repo);
+		expect(result).toMatchObject({ outcome: 'failed', message: expect.stringContaining('u.txt') });
+		expect(read('a.txt')).toBe('a\n');
+	});
+
 	it('refuses, changing nothing, when a file is in the way of a stashed untracked file', async () => {
 		write('a.txt', 'mine\n');
 		write('u.txt', 'stashed\n');
