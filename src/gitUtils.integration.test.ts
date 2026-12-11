@@ -389,6 +389,19 @@ describe('applyStashedChangelist', () => {
 		expect((await getGitStatus(repo)).get('a.txt')).toBe(' M');
 	});
 
+	it('ignores an inherited GIT_ICASE_PATHSPECS', async () => {
+		write('a.txt', 'mine\n');
+		write('b.txt', 'other\n');
+		const { commit } = await stash('one', ['a.txt', 'b.txt']);
+		process.env.GIT_ICASE_PATHSPECS = '1';
+		try {
+			const result = await applyStashedChangelist(commit, ['a.txt'], [], repo);
+			expect(result).toMatchObject({ outcome: 'applied', unfiltered: false });
+		} finally {
+			delete process.env.GIT_ICASE_PATHSPECS;
+		}
+	});
+
 	it('filters the stash without a configured Git identity', async () => {
 		write('a.txt', 'mine\n');
 		write('b.txt', 'other\n');

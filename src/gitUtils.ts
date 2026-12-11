@@ -44,8 +44,12 @@ export interface DiffOptions {
  * All commands run with cwd set to the given directory.
  */
 function execGit(args: string[], cwd: string, options: ExecOptions = {}): Promise<string> {
+	// Paths are always exact: an inherited GIT_ICASE_PATHSPECS would add icase
+	// even to :(literal) pathspecs, which some commands (ls-tree) reject
+	const env = { ...(options.env ?? process.env) };
+	delete env.GIT_ICASE_PATHSPECS;
 	return new Promise((resolve, reject) => {
-		const child = execFile('git', args, { cwd, env: options.env, maxBuffer: 10 * 1024 * 1024 }, (error, stdout, stderr) => {
+		const child = execFile('git', args, { cwd, env, maxBuffer: 10 * 1024 * 1024 }, (error, stdout, stderr) => {
 			if (error) {
 				const msg = stderr.trim() || stdout.trim() || error.message;
 				reject(new GitError(`git ${args[0]} failed: ${msg}`, `${stdout}\n${stderr}`));
