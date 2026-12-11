@@ -2,7 +2,8 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { ChangelistStore, findStaleEntries, validateChangelistName, sanitizeFilePath } from './changelistStore';
+import { ChangelistStore, checkNewPath, findStaleEntries, validateChangelistName, sanitizeFilePath } from './changelistStore';
+import { MetadataLoadError } from './metadataFile';
 
 // ── validateChangelistName ──────────────────────────────────────────────────
 
@@ -47,12 +48,13 @@ describe('validateChangelistName', () => {
 		expect(validateChangelistName('ORIG_HEAD')).toContain('reserved git name');
 		expect(validateChangelistName('MERGE_HEAD')).toContain('reserved git name');
 		expect(validateChangelistName('CHERRY_PICK_HEAD')).toContain('reserved git name');
-		expect(validateChangelistName('REVERT_HEAD')).toContain('reserved git name');
-		expect(validateChangelistName('BISECT_HEAD')).toContain('reserved git name');
-		expect(validateChangelistName('stash')).toContain('reserved git name');
-		expect(validateChangelistName('refs')).toContain('reserved git name');
-		expect(validateChangelistName('objects')).toContain('reserved git name');
-		expect(validateChangelistName('packed-refs')).toContain('reserved git name');
+		expect(validateChangelistName('index')).toContain('reserved git name');
+	});
+
+	it('accepts the names git-cl accepts', () => {
+		for (const name of ['stash', 'refs', 'objects', 'packed-refs', 'REVERT_HEAD', 'BISECT_HEAD']) {
+			expect(validateChangelistName(name)).toBeNull();
+		}
 	});
 
 	it('accepts names similar to but not exactly reserved words', () => {
@@ -101,6 +103,12 @@ describe('validateChangelistName', () => {
 describe('sanitizeFilePath', () => {
 	const gitRoot = '/home/user/project';
 
+	it('accepts names that merely start with two dots', () => {
+		expect(sanitizeFilePath('..config', '/repo')).toBe('..config');
+		expect(sanitizeFilePath('dir/..env', '/repo')).toBe('dir/..env');
+		expect(() => sanitizeFilePath('../x', '/repo')).toThrow(/traversal/);
+	});
+
 	it('accepts valid relative paths', () => {
 		expect(sanitizeFilePath('src/main.ts', gitRoot)).toBe('src/main.ts');
 		expect(sanitizeFilePath('README.md', gitRoot)).toBe('README.md');
@@ -120,9 +128,18 @@ describe('sanitizeFilePath', () => {
 		expect(() => sanitizeFilePath('foo/../../outside', gitRoot)).toThrow('traversal');
 	});
 
-	it('rejects unsafe characters (null bytes, control chars)', () => {
+	it('rejects a NUL, but accepts other characters git-cl may have stored', () => {
 		expect(() => sanitizeFilePath('file\x00name', gitRoot)).toThrow('Unsafe characters');
-		expect(() => sanitizeFilePath('file\x01name', gitRoot)).toThrow('Unsafe characters');
+		expect(sanitizeFilePath('file\x01name\ttab', gitRoot)).toBe('file\x01name\ttab');
+	});
+
+	it('checkNewPath refuses exactly the characters git-cl refuses', () => {
+		for (const bad of ['a;b', 'a|b', 'a&b', 'a`b', 'a$b', 'a\nb', 'a\rb']) {
+			expect(() => checkNewPath(bad)).toThrow('Unsafe characters');
+		}
+		for (const ok of ['a\tb', 'clear\x1b[2J', 'say "hi".txt', '[ab].txt', ':note.txt', 'back\\slash']) {
+			expect(() => checkNewPath(ok)).not.toThrow();
+		}
 	});
 
 	it('normalizes path separators to forward slashes', () => {
@@ -176,29 +193,101 @@ describe('ChangelistStore', () => {
 			expect(store.getNames()).toEqual(['feature', 'bugfix']);
 		});
 
-		it('handles malformed JSON gracefully', () => {
-			fs.writeFileSync(path.join(gitDir, 'cl.json'), 'not json!');
+		it('treats an empty file as no changelists', () => {
+			fs.writeFileSync(path.join(gitDir, 'cl.json'), '  \n');
 			store.load();
 			expect(store.getAll()).toEqual({});
 		});
 
-		it('handles non-object JSON (array)', () => {
-			fs.writeFileSync(path.join(gitDir, 'cl.json'), '["a","b"]');
-			store.load();
+		// Like git-cl 1.6.4+: a damaged file stops instead of being read as empty and overwritten
+		it.each([
+			['malformed JSON', 'not json!', /not valid JSON/],
+			['an array', '["a","b"]', /expected an object/],
+			['null', 'null', /expected an object/],
+			['a non-list value', JSON.stringify({ valid: ['a.ts'], invalid: 'not-array' }), /'invalid' is not a list/],
+			['a non-string path', JSON.stringify({ mixed: [1, 'b.ts'] }), /'mixed' is not a list/],
+		])('refuses %s and never overwrites the file', (_label, content, problem) => {
+			const file = path.join(gitDir, 'cl.json');
+			fs.writeFileSync(file, content);
+			expect(() => store.load()).toThrow(MetadataLoadError);
+			expect(() => store.load()).toThrow(problem);
 			expect(store.getAll()).toEqual({});
+			store.addFiles('feature', ['src/a.ts']);
+			expect(() => store.save()).toThrow(/Refusing to overwrite/);
+			expect(fs.readFileSync(file, 'utf-8')).toBe(content);
 		});
 
-		it('handles null JSON', () => {
-			fs.writeFileSync(path.join(gitDir, 'cl.json'), 'null');
+		it('allows saving again once the file loads', () => {
+			const file = path.join(gitDir, 'cl.json');
+			fs.writeFileSync(file, 'not json!');
+			expect(() => store.load()).toThrow(MetadataLoadError);
+			fs.writeFileSync(file, '{}');
 			store.load();
-			expect(store.getAll()).toEqual({});
+			store.addFiles('feature', ['src/a.ts']);
+			store.save();
+			expect(JSON.parse(fs.readFileSync(file, 'utf-8'))).toEqual({ feature: ['src/a.ts'] });
+		});
+	});
+
+	describe('addFiles without name validation', () => {
+		it('restores a changelist whose name older versions accepted', () => {
+			expect(() => store.addFiles('index', ['a.ts'])).toThrow(/reserved/);
+			store.addFiles('index', ['a.ts'], undefined, { validateName: false });
+			expect(store.getFiles('index')).toEqual(['a.ts']);
+		});
+	});
+
+	describe('findStaleEntries with unusual names', () => {
+		it('reports stale entries of a changelist named __proto__', () => {
+			const lists = JSON.parse('{"__proto__": ["clean.ts"]}');
+			expect(Object.entries(findStaleEntries(lists, new Map(), () => false))).toEqual([['__proto__', ['clean.ts']]]);
+		});
+	});
+
+	describe('moveChangelist', () => {
+		it('renames a changelist and keeps its place in the list', () => {
+			store.addFiles('a', ['a.ts']);
+			store.addFiles('b', ['b.ts']);
+			store.addFiles('c', ['c.ts']);
+			expect(store.moveChangelist('b', 'renamed')).toBe('renamed');
+			expect(store.getNames()).toEqual(['a', 'renamed', 'c']);
+			expect(store.getFiles('renamed')).toEqual(['b.ts']);
 		});
 
-		it('filters out invalid entries (non-string-array values)', () => {
-			const data = { valid: ['a.ts'], invalid: 'not-array', mixed: [1, 'b.ts'] };
-			fs.writeFileSync(path.join(gitDir, 'cl.json'), JSON.stringify(data));
-			store.load();
-			expect(store.getAll()).toEqual({ valid: ['a.ts'] });
+		it('merges into an existing changelist and deletes the source', () => {
+			store.addFiles('src', ['a.ts', 'b.ts']);
+			store.addFiles('dst', ['c.ts']);
+			expect(store.moveChangelist('src', 'dst')).toBe('merged');
+			expect(store.getNames()).toEqual(['dst']);
+			expect(store.getFiles('dst')).toEqual(['c.ts', 'a.ts', 'b.ts']);
+		});
+
+		it('treats names like constructor and __proto__ as ordinary names', () => {
+			store.addFiles('a', ['a.ts']);
+			expect(store.moveChangelist('a', 'constructor')).toBe('renamed');
+			expect(store.getFiles('toString')).toEqual([]);
+			store.addFiles('__proto__', ['b.ts']);
+			expect(store.getNames()).toEqual(['constructor', '__proto__']);
+			store.save();
+			const reloaded = new ChangelistStore(tmpDir);
+			reloaded.load();
+			expect(reloaded.getFiles('__proto__')).toEqual(['b.ts']);
+			expect(reloaded.getFiles('constructor')).toEqual(['a.ts']);
+		});
+
+		it('refuses stashed changelists as source or target', () => {
+			store.addFiles('active', ['a.ts']);
+			expect(() => store.moveChangelist('stashed', 'x', new Set(['stashed']))).toThrow(/stashed/);
+			expect(() => store.moveChangelist('active', 'stashed', new Set(['stashed']))).toThrow(/stashed/);
+			expect(store.getFiles('active')).toEqual(['a.ts']);
+		});
+
+		it('refuses an unknown source, the same name, or an invalid target', () => {
+			store.addFiles('a', ['a.ts']);
+			expect(() => store.moveChangelist('missing', 'x')).toThrow(/not found/);
+			expect(() => store.moveChangelist('a', 'a')).toThrow(/both/);
+			expect(() => store.moveChangelist('a', 'bad name')).toThrow();
+			expect(() => store.moveChangelist('a', 'HEAD')).toThrow(/reserved/);
 		});
 	});
 
@@ -280,6 +369,22 @@ describe('ChangelistStore', () => {
 			};
 			store.addFiles('feat', ['src/a.ts'], stashStore);
 			expect(store.getFiles('feat')).toEqual(['src/a.ts']);
+		});
+
+		it('refuses to add to the name of a stashed changelist, as git-cl does', () => {
+			const stashStore = { getStashedFiles: () => new Set<string>(), getNames: () => ['parked'] };
+			expect(() => store.addFiles('parked', ['src/a.ts'], stashStore)).toThrow('is stashed');
+		});
+
+		it('refuses new paths git-cl refuses, but keeps handling stored ones', () => {
+			expect(() => store.addFiles('feat', ['a$b.txt'])).toThrow('Unsafe characters');
+			// Restored by unstash from a record (checkPaths: false), then moved and removed
+			store.addFiles('feat', ['a$b.txt', 'tab\there.txt'], undefined, { checkPaths: false });
+			store.addFiles('other', ['a$b.txt']);
+			expect(store.getFiles('other')).toEqual(['a$b.txt']);
+			store.removeFiles('other', ['a$b.txt']);
+			store.removeFiles('feat', ['tab\there.txt']);
+			expect(store.getFiles('feat')).toEqual([]);
 		});
 	});
 
@@ -429,12 +534,15 @@ describe('ChangelistStore', () => {
 // ── findStaleEntries / prune ────────────────────────────────────────────────
 
 describe('findStaleEntries', () => {
+	// Untracked files are listed one by one (git status --untracked-files=all)
 	const status = new Map([
 		['modified.ts', ' M'],
 		['deleted.ts', ' D'],
-		['newdir/', '??'],
+		['newdir/file.ts', '??'],
 		['src/lib/changed.ts', 'M '],
+		['gone/a.py', ' D'],
 	]);
+	const dirs = new Set(['src/lib', 'src/lib/', 'src/other', 'newdir', 'linkdir']);
 
 	it('flags only entries Git reports nothing for', () => {
 		const stale = findStaleEntries({
@@ -442,8 +550,19 @@ describe('findStaleEntries', () => {
 			b: ['newdir/file.ts', 'src/lib', 'src/lib/', 'src/other'],
 			c: ['clean2.ts'],
 			empty: [],
-		}, status);
+		}, status, e => dirs.has(e));
 		expect(stale).toEqual({ a: ['clean.ts'], b: ['src/other'], c: ['clean2.ts'] });
+	});
+
+	it('flags missing entries inside an untracked directory', () => {
+		const stale = findStaleEntries({ a: ['newdir/file.ts', 'newdir/missing.txt', 'newdir/ignored.log'] }, status, e => dirs.has(e));
+		expect(stale).toEqual({ a: ['newdir/missing.txt', 'newdir/ignored.log'] });
+	});
+
+	it('keeps a directory entry only while it is a real directory, as git-cl does', () => {
+		// gone/ was deleted (its file shows as deleted); newdir is a real directory
+		const stale = findStaleEntries({ a: ['gone', 'newdir'] }, status, e => dirs.has(e));
+		expect(stale).toEqual({ a: ['gone'] });
 	});
 });
 

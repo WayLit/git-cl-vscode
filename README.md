@@ -12,8 +12,8 @@ Manage [git-cl](https://github.com/BHFock/git-cl) changelists directly in VS Cod
 - **Branch from changelist** — Create a new branch containing only the files in a specific changelist.
 - **Auto-refresh** — The tree updates automatically when `cl.json` changes on disk (e.g. from the CLI tool) or when git status changes.
 - **Manual refresh** — Use the refresh button in the Changelists view or run `git-cl: Refresh Changelists` from the Command Palette.
-- **Prune** — After committing outside git-cl (e.g. plain `git commit`), changelists keep files that no longer have changes. A prune button appears in the Changelists view when there are such entries; it removes them, deletes changelists left empty, then refreshes. Same rules as `git cl prune`. Also available as `git-cl: Prune Changelists`.
-- **Fully interoperable** — Reads and writes the same `.git/cl.json` and `.git/cl-stashes.json` files as the Python CLI, so you can use both tools side by side.
+- **Prune** — After committing outside git-cl (e.g. plain `git commit`), changelists keep files that no longer have changes. A prune button appears in the Changelists view when there are such entries; it removes them, deletes changelists left empty, and forgets stashed changelists whose Git stash was popped or dropped outside git-cl, then refreshes. Same rules as `git cl prune`. Also available as `git-cl: Prune Changelists`.
+- **Fully interoperable** — Reads and writes the same `cl.json` and `cl-stashes.json` files as the Python CLI (git-cl 1.10), following its [metadata compatibility rules](https://github.com/BHFock/git-cl/blob/main/docs/design-notes.md#metadata-compatibility), so you can use both tools side by side. The files live in `git rev-parse --git-dir`, so each linked worktree has its own changelists. Fields the extension does not know are kept, and a damaged file is reported instead of being overwritten.
 
 ## Installation
 
@@ -79,6 +79,7 @@ All commands are available via the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+
 | `git-cl: Expand All` / `git-cl: Collapse All` | Expand or collapse every changelist and folder (one toggle button in the view title bar) |
 | `git-cl: Add to Changelist` | Add files to a changelist |
 | `git-cl: Remove from Changelist` | Remove files from their changelist |
+| `git-cl: Rename or Merge Changelist...` | Rename a changelist, or merge it into an existing one (`git cl move`) |
 | `git-cl: Delete Changelist` | Delete a changelist |
 | `git-cl: Delete All Changelists` | Delete all changelists |
 | `git-cl: Stage Changelist` | Stage tracked files in a changelist |

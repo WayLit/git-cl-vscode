@@ -2,9 +2,10 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
 import { execFile } from 'child_process';
-import { ChangelistStore, findStaleEntries } from './changelistStore';
-import { StashStore, StashMetadata } from './stashStore';
-import { getGitStatus, GitStatusMap } from './gitUtils';
+import { ChangelistStore, findStaleEntries, realDirChecker } from './changelistStore';
+import { StashStore, StashMetadata, describeStashOrigin } from './stashStore';
+import { MetadataLoadError } from './metadataFile';
+import { findOrphanedStashes, getGitStatus, GitStatusMap, isRenameSource } from './gitUtils';
 
 const HEAD_SCHEME = 'git-cl-head';
 
@@ -36,8 +37,7 @@ class HeadContentProvider implements vscode.TextDocumentContentProvider {
 }
 
 function formatStashLabel(name: string, meta: StashMetadata): string {
-	const date = new Date(meta.timestamp).toLocaleDateString();
-	return `${name} (stashed from ${meta.source_branch}, ${date})`;
+	return `${name} (${describeStashOrigin(meta)})`;
 }
 
 export type TreeNode =
@@ -72,6 +72,8 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 	private readonly disposables: vscode.Disposable[] = [];
 
 	private refreshTimeout: ReturnType<typeof setTimeout> | undefined;
+	/** Bumped by each refresh; an older one still awaiting Git then publishes nothing */
+	private refreshSeq = 0;
 	private lastWarnedMissingFiles = new Set<string>();
 
 	// Cached data from last refresh
@@ -80,17 +82,25 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 	private cachedGitStatus: GitStatusMap = new Map();
 	private cachedUnassigned: string[] = [];
 
-	private readonly gitCommonDir: string;
+	private lastLoadError: string | undefined;
 	private viewMode: ViewMode = 'list';
 	// Set by Expand/Collapse All. VS Code remembers each item's expansion by id, so the
 	// generation goes into container ids to make it apply the new state.
 	private forcedState: vscode.TreeItemCollapsibleState | undefined;
 	private generation = 0;
 
-	constructor(private readonly gitRoot: string, private readonly outputChannel?: vscode.OutputChannel, gitCommonDir?: string, private readonly gitDir: string = path.join(gitRoot, '.git')) {
-		this.gitCommonDir = gitCommonDir ?? path.join(gitRoot, '.git');
-		this.changelistStore = new ChangelistStore(gitRoot, this.gitCommonDir);
-		this.stashStore = new StashStore(gitRoot, this.gitCommonDir);
+	/**
+	 * @param gitDir the worktree's own git directory (`git rev-parse --git-dir`), where git-cl keeps cl.json and cl-stashes.json
+	 * @param gitCommonDir the directory shared by all worktrees (`git rev-parse --git-common-dir`), which holds the stash list
+	 */
+	constructor(
+		private readonly gitRoot: string,
+		private readonly outputChannel?: vscode.OutputChannel,
+		private readonly gitDir: string = path.join(gitRoot, '.git'),
+		private readonly gitCommonDir: string = gitDir,
+	) {
+		this.changelistStore = new ChangelistStore(gitRoot, gitDir);
+		this.stashStore = new StashStore(gitRoot, gitDir);
 
 		// Register HEAD content provider for diffs
 		this.disposables.push(
@@ -109,10 +119,14 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 
 	private setupWatchers(): void {
 		const patterns = [
-			{ dir: this.gitCommonDir, file: 'cl.json' },
-			{ dir: this.gitCommonDir, file: 'cl-stashes.json' },
+			{ dir: this.gitDir, file: 'cl.json' },
+			{ dir: this.gitDir, file: 'cl-stashes.json' },
 			{ dir: this.gitDir, file: 'index' },
 			{ dir: this.gitDir, file: 'HEAD' },
+			// A stash popped or dropped with plain git (in any worktree) can orphan a stash record
+			{ dir: this.gitCommonDir, file: 'logs/refs/stash' },
+			// The same with the reftable ref backend, which rewrites this list on every ref update
+			{ dir: this.gitCommonDir, file: 'reftable/tables.list' },
 		];
 		for (const { dir, file } of patterns) {
 			const watcher = vscode.workspace.createFileSystemWatcher(
@@ -143,9 +157,31 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 	}
 
 	async refresh(): Promise<void> {
-		this.changelistStore.load();
-		this.stashStore.load();
+		const seq = ++this.refreshSeq;
+		try {
+			this.changelistStore.load();
+			this.stashStore.load();
+			this.lastLoadError = undefined;
+		} catch (err) {
+			if (!(err instanceof MetadataLoadError)) {
+				throw err;
+			}
+			// Show nothing rather than half the data, and warn once per problem
+			this.cachedChangelists = {};
+			this.cachedStashData = {};
+			this.cachedUnassigned = [];
+			void vscode.commands.executeCommand('setContext', 'git-cl:hasStaleEntries', false);
+			if (this.lastLoadError !== err.message) {
+				this.lastLoadError = err.message;
+				this.outputChannel?.appendLine(`git-cl: ${err.message} ${err.hint}`);
+				void vscode.window.showErrorMessage(`git-cl: ${err.message} ${err.hint}`);
+			}
+			this._onDidChangeTreeData.fire(undefined);
+			return;
+		}
 
+		// Independent of the status: read the stash list meanwhile
+		const orphanedStashes = findOrphanedStashes(this.stashStore.getAll(), this.gitRoot);
 		let gitStatus: GitStatusMap;
 		let gitStatusOk = true;
 		try {
@@ -156,12 +192,19 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 			this.outputChannel?.appendLine(`git-cl: Failed to read git status: ${errMsg}`);
 			gitStatus = new Map();
 		}
+		if (seq !== this.refreshSeq) {
+			return;
+		}
 
 		this.cachedChangelists = this.changelistStore.getAll();
 		this.cachedStashData = this.stashStore.getAll();
 		this.cachedGitStatus = gitStatus;
 		// Without a git status every entry would look stale, so don't offer to prune
-		const hasStale = gitStatusOk && Object.keys(findStaleEntries(this.cachedChangelists, gitStatus)).length > 0;
+		const hasStale = (gitStatusOk && Object.keys(findStaleEntries(this.cachedChangelists, gitStatus, realDirChecker(this.gitRoot))).length > 0)
+			|| (await orphanedStashes).length > 0;
+		if (seq !== this.refreshSeq) {
+			return;
+		}
 		void vscode.commands.executeCommand('setContext', 'git-cl:hasStaleEntries', hasStale);
 
 		// Compute unassigned files
@@ -175,7 +218,7 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 		const stashedFiles = this.stashStore.getStashedFiles();
 		this.cachedUnassigned = [];
 		for (const [filePath] of gitStatus) {
-			if (!assignedFiles.has(filePath) && !stashedFiles.has(filePath)) {
+			if (!assignedFiles.has(filePath) && !stashedFiles.has(filePath) && !isRenameSource(gitStatus, filePath)) {
 				this.cachedUnassigned.push(filePath);
 			}
 		}
@@ -457,6 +500,9 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 		}
 
 		try {
+			// Reloaded: the cached copy may predate a change by git-cl
+			this.changelistStore.load();
+			this.stashStore.load();
 			this.changelistStore.addFiles(targetChangelist, filePaths, this.stashStore);
 			this.changelistStore.save();
 		} catch (e: unknown) {

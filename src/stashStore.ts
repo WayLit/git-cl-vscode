@@ -1,70 +1,101 @@
-import * as fs from 'fs';
 import * as path from 'path';
+import { dictionary, isPlainObject, isStringList, readMetadataFile, writeMetadataFile } from './metadataFile';
 
-/** Categories of files in a stash, matching Python git-cl format */
+/**
+ * Categories of files in a stash. git-cl writes `deleted_files`; only
+ * `untracked` is read back on unstash. Other categories are kept as they are.
+ */
 export interface FileCategories {
-	unstaged_changes: string[];
-	staged_additions: string[];
-	untracked: string[];
-	deleted: string[];
+	unstaged_changes?: string[];
+	staged_additions?: string[];
+	untracked?: string[];
+	deleted_files?: string[];
+	[category: string]: string[] | undefined;
 }
 
-/** Metadata for a single stashed changelist, matching Python git-cl format */
+/**
+ * A stash record in cl-stashes.json. git-cl requires `stash_ref` and `files`;
+ * everything else is optional. Fields this extension does not know are kept
+ * when the file is written back (see git-cl's "Metadata Compatibility").
+ */
 export interface StashMetadata {
 	stash_ref: string;
-	stash_message: string;
 	files: string[];
-	timestamp: string;
-	source_branch: string;
-	file_categories: FileCategories;
+	/** Commit hash of the Git stash (git-cl 1.6.5+); identifies it exactly. */
+	stash_commit?: string;
+	stash_message?: string;
+	timestamp?: string;
+	/** null when stashed from a detached HEAD. */
+	source_branch?: string | null;
+	file_categories?: FileCategories;
+	[field: string]: unknown;
 }
 
 /** JSON shape of cl-stashes.json: mapping of changelist name → stash metadata */
 export type StashData = Record<string, StashMetadata>;
 
+/** Check stash data the way git-cl does. Returns the first problem, or null. */
+export function checkStashData(data: unknown): string | null {
+	if (!isPlainObject(data)) {
+		return 'expected an object mapping changelist names to stash records';
+	}
+	for (const [name, record] of Object.entries(data)) {
+		if (!isPlainObject(record)) {
+			return `the record for '${name}' is not an object`;
+		}
+		if (typeof record.stash_ref !== 'string') {
+			return `the record for '${name}' has no valid 'stash_ref'`;
+		}
+		if (!isStringList(record.files)) {
+			return `the record for '${name}' has no valid 'files' list`;
+		}
+		if (record.stash_commit !== undefined && typeof record.stash_commit !== 'string') {
+			return `the record for '${name}' has an invalid 'stash_commit'`;
+		}
+		const categories = record.file_categories === undefined ? {} : record.file_categories;
+		if (!isPlainObject(categories) || !Object.values(categories).every(isStringList)) {
+			return `the record for '${name}' has invalid 'file_categories'`;
+		}
+	}
+	return null;
+}
+
 /**
- * StashStore manages .git/cl-stashes.json — the mapping of changelist names
+ * StashStore manages cl-stashes.json — the mapping of changelist names
  * to stash metadata.
  *
  * Data format is compatible with the Python git-cl tool.
  */
 export class StashStore {
 	private readonly filePath: string;
-	private data: StashData = {};
+	private data: StashData = dictionary();
+	private loaded = true;
 
-	constructor(private readonly gitRoot: string, gitCommonDir?: string) {
-		this.filePath = path.join(gitCommonDir ?? path.join(gitRoot, '.git'), 'cl-stashes.json');
+	/** @param gitDir the worktree's own git directory (`git rev-parse --git-dir`), where git-cl keeps its files */
+	constructor(private readonly gitRoot: string, gitDir?: string) {
+		this.filePath = path.join(gitDir ?? path.join(gitRoot, '.git'), 'cl-stashes.json');
 	}
 
-	/** Load stash data from disk. Returns empty data if file doesn't exist. */
+	/**
+	 * Load stash data from disk. A missing or empty file is no data.
+	 * Throws MetadataLoadError if the file cannot be used; saving is then
+	 * refused until a load succeeds, so the file is never overwritten.
+	 */
 	load(): void {
-		try {
-			const raw = fs.readFileSync(this.filePath, 'utf-8');
-			const parsed = JSON.parse(raw);
-			if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-				this.data = {};
-				return;
-			}
-			// Validate structure
-			const result: StashData = {};
-			for (const [name, meta] of Object.entries(parsed)) {
-				if (isValidStashMetadata(meta)) {
-					result[name] = meta as StashMetadata;
-				}
-			}
-			this.data = result;
-		} catch {
-			this.data = {};
-		}
+		this.loaded = false;
+		this.data = dictionary();
+		this.data = dictionary(Object.entries(readMetadataFile(this.filePath, checkStashData) as StashData));
+		this.loaded = true;
 	}
 
-	/** Save stash data to disk. Empty data results in an empty object. */
+	/** Save stash data to disk. */
 	save(): void {
-		const dir = path.dirname(this.filePath);
-		if (!fs.existsSync(dir)) {
-			fs.mkdirSync(dir, { recursive: true });
+		if (!this.loaded) {
+			throw new Error(`Refusing to overwrite ${this.filePath}: it could not be read.`);
 		}
-		fs.writeFileSync(this.filePath, JSON.stringify(this.data, null, 2) + '\n', 'utf-8');
+		// Damaged since it was loaded? Then this throws rather than overwrite it
+		readMetadataFile(this.filePath, checkStashData);
+		writeMetadataFile(this.filePath, this.data);
 	}
 
 	/** Get all stashed changelists. */
@@ -111,33 +142,11 @@ export class StashStore {
 	}
 }
 
-/** Type guard for StashMetadata validation */
-function isValidStashMetadata(value: unknown): value is StashMetadata {
-	if (typeof value !== 'object' || value === null) {
-		return false;
-	}
-	const obj = value as Record<string, unknown>;
-	return (
-		typeof obj.stash_ref === 'string' &&
-		typeof obj.stash_message === 'string' &&
-		Array.isArray(obj.files) &&
-		obj.files.every((f: unknown) => typeof f === 'string') &&
-		typeof obj.timestamp === 'string' &&
-		typeof obj.source_branch === 'string' &&
-		typeof obj.file_categories === 'object' &&
-		obj.file_categories !== null &&
-		isValidFileCategories(obj.file_categories)
-	);
-}
-
-/** Type guard for FileCategories validation */
-function isValidFileCategories(value: unknown): value is FileCategories {
-	if (typeof value !== 'object' || value === null) {
-		return false;
-	}
-	const obj = value as Record<string, unknown>;
-	const requiredArrays = ['unstaged_changes', 'staged_additions', 'untracked', 'deleted'];
-	return requiredArrays.every(
-		key => Array.isArray(obj[key]) && (obj[key] as unknown[]).every((f: unknown) => typeof f === 'string')
-	);
+/** "stashed from main, 1/2/2026"-style origin text; tolerates records without branch or time. */
+export function describeStashOrigin(meta: Readonly<StashMetadata>): string {
+	const branch = typeof meta.source_branch === 'string' && meta.source_branch ? meta.source_branch : 'detached HEAD';
+	const time = typeof meta.timestamp === 'string' ? new Date(meta.timestamp) : undefined;
+	return time && !isNaN(time.getTime())
+		? `stashed from ${branch}, ${time.toLocaleDateString()}`
+		: `stashed from ${branch}`;
 }
