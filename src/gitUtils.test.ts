@@ -187,9 +187,9 @@ describe('literalPathspecs', () => {
 		expect(literalPathspecs(['[ab].txt', ':x'])).toEqual([':(literal)[ab].txt', ':(literal):x']);
 	});
 
-	it('leaves paths alone when GIT_LITERAL_PATHSPECS is set, since Git then rejects the prefix', () => {
-		process.env.GIT_LITERAL_PATHSPECS = '1';
-		expect(literalPathspecs(['[ab].txt'])).toEqual(['[ab].txt']);
+	it('prefixes even with GIT_LITERAL_PATHSPECS set, which execGit removes for Git', () => {
+		process.env.GIT_LITERAL_PATHSPECS = '2';
+		expect(literalPathspecs(['[ab].txt'])).toEqual([':(literal)[ab].txt']);
 	});
 });
 

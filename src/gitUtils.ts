@@ -46,10 +46,15 @@ export interface DiffOptions {
 function execGit(args: string[], cwd: string, options: ExecOptions = {}): Promise<string> {
 	// Paths are always exact: an inherited GIT_ICASE_PATHSPECS would add icase
 	// even to :(literal) pathspecs, which some commands (ls-tree) reject
+	// even to :(literal) pathspecs, which some commands (ls-tree) reject; an
+	// inherited GIT_LITERAL_PATHSPECS would read the :(literal) prefix as part
+	// of the name (Git accepts more spellings of "true" than can be matched)
 	const env = { ...(options.env ?? process.env) };
 	delete env.GIT_ICASE_PATHSPECS;
+	delete env.GIT_LITERAL_PATHSPECS;
 	return new Promise((resolve, reject) => {
-		const child = execFile('git', args, { cwd, env, maxBuffer: 10 * 1024 * 1024 }, (error, stdout, stderr) => {
+		// A status listing every untracked file of a large unignored tree can be long
+		const child = execFile('git', args, { cwd, env, maxBuffer: 512 * 1024 * 1024 }, (error, stdout, stderr) => {
 			if (error) {
 				const msg = stderr.trim() || stdout.trim() || error.message;
 				reject(new GitError(`git ${args[0]} failed: ${msg}`, `${stdout}\n${stderr}`));
@@ -76,14 +81,10 @@ export class GitError extends Error {
 /**
  * Mark paths as literal file names for Git, not pathspec patterns, so that
  * `[ab].txt` does not also match `a.txt` and a leading `:` is not magic.
- * If GIT_LITERAL_PATHSPECS is set, Git already reads every path literally
- * and rejects the prefix, so the paths are returned unchanged.
+ * execGit removes an inherited GIT_LITERAL_PATHSPECS, which would make Git
+ * read the prefix as part of the name.
  */
 export function literalPathspecs(paths: readonly string[]): string[] {
-	const env = (process.env.GIT_LITERAL_PATHSPECS ?? '').trim().toLowerCase();
-	if (['1', 'true', 'yes', 'on'].includes(env)) {
-		return [...paths];
-	}
 	return paths.map(p => `:(literal)${p}`);
 }
 
@@ -330,12 +331,24 @@ export async function gitCommit(files: string[], message: string, gitRoot: strin
 		// update-index stages exactly these paths: unlike git add, it does not
 		// take files under a path that has become a directory.
 		const toAdd = files.filter(f => !isRenameSource(status, f));
-		if (toAdd.length > 0) {
-			await execGit(['update-index', '--add', '--remove', '-z', '--stdin'], gitRoot, {
-				input: toAdd.map(f => f + '\0').join(''),
-			});
+		// If the commit fails (a hook, signing), the index is put back: it may
+		// hold a staged resolution that differs from the work tree
+		const indexFile = path.resolve(gitRoot, (await execGit(['rev-parse', '--git-path', 'index'], gitRoot)).trim());
+		const saved = `${indexFile}.git-cl-${process.pid}-${Date.now()}`;
+		fs.copyFileSync(indexFile, saved);
+		try {
+			if (toAdd.length > 0) {
+				await execGit(['update-index', '--add', '--remove', '-z', '--stdin'], gitRoot, {
+					input: toAdd.map(f => f + '\0').join(''),
+				});
+			}
+			await execGit(['commit', '-m', message], gitRoot, { env });
+		} catch (commitError: unknown) {
+			fs.copyFileSync(saved, indexFile);
+			throw commitError;
+		} finally {
+			fs.rmSync(saved, { force: true });
 		}
-		await execGit(['commit', '-m', message], gitRoot, { env });
 	}
 }
 

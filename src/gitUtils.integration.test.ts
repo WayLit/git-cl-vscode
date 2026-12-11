@@ -94,6 +94,16 @@ describe('status details git-cl relies on', () => {
 		expect([...await getStagedPaths(repo)]).toEqual(['a.txt']);
 	});
 
+	it('reads a status longer than 10 MiB', async () => {
+		const dir = path.join(repo, 'big');
+		fs.mkdirSync(dir);
+		const name = 'x'.repeat(200);
+		for (let i = 0; i < 60000; i++) {
+			fs.writeFileSync(path.join(dir, `${name}${i}`), '');
+		}
+		expect((await getGitStatus(repo)).size).toBe(60000);
+	}, 60000);
+
 	it('finds unresolved merge conflicts', async () => {
 		git('checkout', '-q', '-b', 'other');
 		write('a.txt', 'theirs\n');
@@ -185,6 +195,16 @@ describe('gitCommit against git', () => {
 		expect(git('rev-parse', 'HEAD^1')).toBe(head);
 		expect(git('ls-tree', '-r', '--name-only', 'HEAD')).toBe('b.txt\n');
 		expect(git('ls-files', '--', 'a.txt/local.json')).toBe('');
+	});
+
+	it('puts the index back when the merge commit is rejected', async () => {
+		startConflictedMerge();
+		write('a.txt', 'edited again\n');
+		fs.writeFileSync(path.join(repo, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+		await expect(gitCommit(['a.txt'], 'merge', repo)).rejects.toThrow();
+		// The staged resolution is still staged, not replaced by the work tree
+		expect(git('show', ':a.txt')).toBe('resolved\n');
+		expect(fs.readdirSync(path.join(repo, '.git')).filter(f => f.includes('git-cl-'))).toEqual([]);
 	});
 
 	it('refuses a merge commit that would take staged changes outside the changelist', async () => {
@@ -484,6 +504,20 @@ describe('applyStashedChangelist', () => {
 			expect(result).toMatchObject({ outcome: 'applied', unfiltered: false });
 		} finally {
 			delete process.env.GIT_ICASE_PATHSPECS;
+		}
+	});
+
+	it('ignores an inherited GIT_LITERAL_PATHSPECS, in any spelling Git takes as true', async () => {
+		write('a.txt', 'mine\n');
+		write('b.txt', 'other\n');
+		const { commit } = await stash('one', ['a.txt', 'b.txt']);
+		process.env.GIT_LITERAL_PATHSPECS = '2';
+		try {
+			const result = await applyStashedChangelist(commit, ['a.txt'], [], repo);
+			expect(result).toMatchObject({ outcome: 'applied', unfiltered: false });
+			expect(read('a.txt')).toBe('mine\n');
+		} finally {
+			delete process.env.GIT_LITERAL_PATHSPECS;
 		}
 	});
 
