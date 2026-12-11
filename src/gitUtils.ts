@@ -610,24 +610,24 @@ export async function restoreIndexFromStash(
 
 	const toRestore: string[] = [];
 	const notRestored: string[] = [];
-	// Mode and hash of a path in a commit, so a changed executable bit counts as a change
-	const treeEntry = async (rev: string, file: string): Promise<string | undefined> => {
+	const candidates = stagedFiles.filter(f => !alreadyStaged.has(f));
+	// Mode and hash of each path in a commit, so a changed executable bit counts as a change
+	const treeEntries = async (rev: string): Promise<Map<string, string>> => {
+		const map = new Map<string, string>();
+		if (candidates.length === 0) {
+			return map;
+		}
 		try {
-			const out = await execGit(['ls-tree', '-z', rev, '--', ...literalPathspecs([file])], gitRoot);
-			const entry = out.split('\0').find(e => e.endsWith('\t' + file));
-			return entry?.substring(0, entry.indexOf('\t'));
-		} catch {
-			return undefined;
-		}
+			for (const entry of await execGitList(['ls-tree', '-z', rev, '--', ...literalPathspecs(candidates)], gitRoot)) {
+				const tab = entry.indexOf('\t');
+				map.set(entry.substring(tab + 1), entry.substring(0, tab));
+			}
+		} catch { /* no such commit (no HEAD yet): no entries */ }
+		return map;
 	};
+	const [before, now] = await Promise.all([treeEntries(`${stashRef}^1`), treeEntries('HEAD')]);
 	for (const file of stagedFiles) {
-		if (alreadyStaged.has(file)) {
-			notRestored.push(file);
-			continue;
-		}
-		const before = await treeEntry(`${stashRef}^1`, file);
-		const now = await treeEntry('HEAD', file);
-		(before === now ? toRestore : notRestored).push(file);
+		(!alreadyStaged.has(file) && before.get(file) === now.get(file) ? toRestore : notRestored).push(file);
 	}
 	if (toRestore.length > 0) {
 		await execGit(['reset', '--quiet', `${stashRef}^2`, '--', ...literalPathspecs(toRestore)], gitRoot);

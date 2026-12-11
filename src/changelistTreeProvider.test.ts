@@ -95,6 +95,7 @@ describe('ChangelistTreeDataProvider refresh', () => {
 			{ dir: worktreeDir, file: 'index' },
 			{ dir: worktreeDir, file: 'HEAD' },
 			{ dir: commonDir, file: 'logs/refs/stash' },
+			{ dir: commonDir, file: 'reftable/tables.list' },
 		]);
 	});
 

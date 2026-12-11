@@ -125,6 +125,8 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 			{ dir: this.gitDir, file: 'HEAD' },
 			// A stash popped or dropped with plain git (in any worktree) can orphan a stash record
 			{ dir: this.gitCommonDir, file: 'logs/refs/stash' },
+			// The same with the reftable ref backend, which rewrites this list on every ref update
+			{ dir: this.gitCommonDir, file: 'reftable/tables.list' },
 		];
 		for (const { dir, file } of patterns) {
 			const watcher = vscode.workspace.createFileSystemWatcher(
