@@ -72,6 +72,8 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 	private readonly disposables: vscode.Disposable[] = [];
 
 	private refreshTimeout: ReturnType<typeof setTimeout> | undefined;
+	/** Bumped by each refresh; an older one still awaiting Git then publishes nothing */
+	private refreshSeq = 0;
 	private lastWarnedMissingFiles = new Set<string>();
 
 	// Cached data from last refresh
@@ -153,6 +155,7 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 	}
 
 	async refresh(): Promise<void> {
+		const seq = ++this.refreshSeq;
 		try {
 			this.changelistStore.load();
 			this.stashStore.load();
@@ -185,6 +188,9 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 			this.outputChannel?.appendLine(`git-cl: Failed to read git status: ${errMsg}`);
 			gitStatus = new Map();
 		}
+		if (seq !== this.refreshSeq) {
+			return;
+		}
 
 		this.cachedChangelists = this.changelistStore.getAll();
 		this.cachedStashData = this.stashStore.getAll();
@@ -192,6 +198,9 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 		// Without a git status every entry would look stale, so don't offer to prune
 		const hasStale = (gitStatusOk && Object.keys(findStaleEntries(this.cachedChangelists, gitStatus)).length > 0)
 			|| (await findOrphanedStashes(this.cachedStashData, this.gitRoot)).length > 0;
+		if (seq !== this.refreshSeq) {
+			return;
+		}
 		void vscode.commands.executeCommand('setContext', 'git-cl:hasStaleEntries', hasStale);
 
 		// Compute unassigned files

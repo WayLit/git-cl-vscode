@@ -41,11 +41,13 @@ export function readMetadataFile(filePath: string, check: (data: unknown) => str
 	try {
 		// Strict, like git-cl: lenient decoding would turn invalid bytes into
 		// U+FFFD, and the next save would write the changed paths back
-		raw = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+		// ignoreBOM keeps a byte order mark, so that JSON.parse rejects it as git-cl does
+		raw = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
 	} catch {
 		throw new MetadataLoadError(filePath, 'not valid UTF-8');
 	}
-	if (raw.trim().length === 0) {
+	// Only JSON whitespace: String.prototype.trim would also remove a BOM
+	if (/^[ \t\n\r]*$/.test(raw)) {
 		return {};
 	}
 	let data: unknown;
@@ -70,7 +72,8 @@ export function writeMetadataFile(filePath: string, data: unknown): void {
 	fs.mkdirSync(dir, { recursive: true });
 	const tmpPath = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${Date.now()}.tmp`);
 	try {
-		fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', 'utf-8');
+		// Private, like the files git-cl writes (mkstemp creates them with mode 0600)
+		fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', { encoding: 'utf-8', mode: 0o600 });
 		fs.renameSync(tmpPath, filePath);
 	} catch (err) {
 		try { fs.unlinkSync(tmpPath); } catch { /* already gone */ }

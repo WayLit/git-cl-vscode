@@ -132,6 +132,19 @@ describe('StashStore', () => {
 			expect(fs.readFileSync(file).equals(bytes)).toBe(true);
 		});
 
+		it('refuses a file with a byte order mark, as git-cl does', () => {
+			fs.writeFileSync(path.join(gitDir, 'cl-stashes.json'), '\uFEFF{}');
+			expect(() => store.load()).toThrow(/not valid JSON/);
+			fs.writeFileSync(path.join(gitDir, 'cl-stashes.json'), '\uFEFF');
+			expect(() => store.load()).toThrow(/not valid JSON/);
+		});
+
+		it.skipIf(process.platform === 'win32')('writes the file private to the user, like git-cl', () => {
+			store.setStash('x', makeMetadata());
+			store.save();
+			expect(fs.statSync(path.join(gitDir, 'cl-stashes.json')).mode & 0o777).toBe(0o600);
+		});
+
 		it('reads valid non-ASCII paths', () => {
 			fs.writeFileSync(path.join(gitDir, 'cl-stashes.json'), JSON.stringify({ x: { stash_ref: 's', files: ['ü.txt'] } }));
 			store.load();

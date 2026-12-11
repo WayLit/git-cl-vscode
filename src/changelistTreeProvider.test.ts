@@ -110,6 +110,17 @@ describe('ChangelistTreeDataProvider refresh', () => {
 		expect(fs.readFileSync(file, 'utf-8')).toBe('{ not json');
 	});
 
+	it('lets the newest refresh win when an older one is still waiting for git status', async () => {
+		let release!: (m: Map<string, string>) => void;
+		mocks.getGitStatus.mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+		const older = provider.refresh();
+		fs.writeFileSync(path.join(worktreeDir, 'cl.json'), '{ broken');
+		await provider.refresh();
+		release(new Map([['file.txt', ' M']]));
+		await older;
+		expect(provider.getChildren()).toEqual([]);
+	});
+
 	it('reloads removed changelists on manual refresh', async () => {
 		expect(provider.getChildren()).toContainEqual({ type: 'changelist', name: 'feature' });
 		fs.writeFileSync(path.join(worktreeDir, 'cl.json'), '{}');
