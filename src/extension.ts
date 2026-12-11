@@ -1424,7 +1424,7 @@ async function stashSingleChangelist(
 	// Unstash checks the saved paths with sanitizeFilePath; refuse now what it would refuse then
 	for (const f of files) {
 		try {
-			sanitizeFilePath(f, gitRoot);
+			checkStashablePath(f, gitRoot);
 		} catch (e: unknown) {
 			vscode.window.showErrorMessage(`git-cl: Cannot stash changelist "${name}": ${e instanceof Error ? e.message : String(e)}`);
 			return false;
@@ -1597,13 +1597,7 @@ async function unstashSingleChangelist(
 	}
 	// Checked before anything changes: the changelist could not be restored afterwards
 	try {
-		metadata.files.forEach(f => sanitizeFilePath(f, gitRoot));
-		// git-cl can store non-UTF-8 file names as lone surrogates, which Node
-		// cannot pass to Git unchanged; the stash would be applied without them
-		const unencodable = metadata.files.find(f => /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(f));
-		if (unencodable !== undefined) {
-			throw new Error(`the path ${JSON.stringify(unencodable)} is not valid UTF-8; unstash it with git cl unstash`);
-		}
+		metadata.files.forEach(f => checkStashablePath(f, gitRoot));
 	} catch (e: unknown) {
 		vscode.window.showErrorMessage(`git-cl: Cannot unstash "${name}": ${e instanceof Error ? e.message : String(e)}`);
 		return 'failed';
@@ -1792,6 +1786,19 @@ async function unstashSingleChangelist(
 	}
 
 	return conflicted ? 'conflict' : 'ok';
+}
+
+/**
+ * Throw if a path cannot go through a stash and back: Stash and Unstash
+ * check the same, so the extension never creates a stash it cannot restore.
+ */
+function checkStashablePath(file: string, gitRoot: string): void {
+	sanitizeFilePath(file, gitRoot);
+	// git-cl can store non-UTF-8 file names as lone surrogates, which Node
+	// cannot pass to Git unchanged; the stash would be applied without them
+	if (/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(file)) {
+		throw new Error(`the path ${JSON.stringify(file)} is not valid UTF-8; use git cl stash and git cl unstash for it`);
+	}
 }
 
 /**

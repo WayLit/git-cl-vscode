@@ -420,6 +420,21 @@ describe('applyStashedChangelist', () => {
 		expect(read('a.txt/child')).toBe('new\n');
 	});
 
+	it('restores an untracked file where the stash deletes the directory in its way', async () => {
+		fs.mkdirSync(path.join(repo, 'dir'));
+		write('dir/child', 'x\n');
+		git('add', 'dir/child');
+		git('commit', '-q', '-m', 'dir');
+		git('rm', '-q', 'dir/child');
+		write('dir', 'now a file\n');
+		// A path-limited stash cannot take this; a whole one can
+		git('stash', 'push', '-q', '-u', '-m', 'git-cl-stash:one:t');
+		const commit = git('rev-parse', 'stash@{0}').trim();
+		const result = await applyStashedChangelist(commit, ['dir/child', 'dir'], ['dir'], repo);
+		expect(result.outcome).toBe('applied');
+		expect(read('dir')).toBe('now a file\n');
+	});
+
 	it('refuses, changing nothing, when a file is in the way of a stashed untracked file', async () => {
 		write('a.txt', 'mine\n');
 		write('u.txt', 'stashed\n');

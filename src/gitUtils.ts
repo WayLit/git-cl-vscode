@@ -642,8 +642,10 @@ async function stashTouchesFiles(stashCommit: string, files: readonly string[], 
  */
 export async function dropStashCommit(stashCommit: string, gitRoot: string): Promise<boolean> {
 	let output: string;
+	let listed: StashEntry[] | null;
 	try {
-		const entry = (await gitStashList(gitRoot))?.find(e => e.commit === stashCommit);
+		listed = await gitStashList(gitRoot);
+		const entry = listed?.find(e => e.commit === stashCommit);
 		if (!entry) {
 			return false;
 		}
@@ -658,7 +660,9 @@ export async function dropStashCommit(stashCommit: string, gitRoot: string): Pro
 	}
 	if (dropped) {
 		try {
-			const subject = (await execGit(['show', '-s', '--format=%s', dropped], gitRoot)).trim();
+			// Its reflog message if it was listed (lookups by message use that), else the commit's subject
+			const subject = listed?.find(e => e.commit === dropped)?.message
+				?? (await execGit(['show', '-s', '--format=%s', dropped], gitRoot)).trim();
 			await execGit(['stash', 'store', '--quiet', '-m', subject, dropped], gitRoot);
 		} catch (e: unknown) {
 			throw new Error(
@@ -770,6 +774,15 @@ export async function applyStashedChangelist(
 			// Git applies the tracked part first: files it deletes are not in the way
 			const deleted = new Set((await execGit(['diff', '--name-only', '-z', '--no-renames', '--ignore-submodules=none',
 				'--diff-filter=D', `${toApply}^1`, toApply], gitRoot)).split('\0').filter(Boolean));
+			const allFilesDeleted = (dir: string): boolean => {
+				for (const entry of fs.readdirSync(path.join(gitRoot, dir), { withFileTypes: true })) {
+					const rel = `${dir}/${entry.name}`;
+					if (entry.isDirectory() ? !allFilesDeleted(rel) : !deleted.has(rel)) {
+						return false;
+					}
+				}
+				return true;
+			};
 			const inTheWay = untracked.filter(f => {
 				// The path itself, or a file where it needs a directory
 				const parts = f.split('/');
@@ -780,6 +793,10 @@ export async function applyStashedChangelist(
 						stat = fs.lstatSync(path.join(gitRoot, prefix));
 					} catch {
 						return false;
+					}
+					if (i === parts.length && stat.isDirectory()) {
+						// A directory the stash's deletions empty is gone before untracked files return
+						return !allFilesDeleted(prefix);
 					}
 					if (i === parts.length || !stat.isDirectory()) {
 						return !deleted.has(prefix);
