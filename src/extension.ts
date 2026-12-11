@@ -911,7 +911,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			const stashStore = scmProvider.getStashStore();
 			stashStore.load();
 			// Oldest first, as git-cl unstashes them
-			const stamp = (n: string) => String(stashStore.getStash(n)?.timestamp ?? '');
+			const stamp = (n: string) => { const t = stashStore.getStash(n)?.timestamp; return typeof t === 'string' ? t : ''; };
 			const names = [...stashStore.getNames()].sort((a, b) => stamp(a).localeCompare(stamp(b)));
 
 			if (names.length === 0) {
@@ -1495,6 +1495,17 @@ async function stashSingleChangelist(
 	};
 
 	const stashableFiles: string[] = [];
+
+	// A directory entry (from older versions) has no status of its own: its
+	// files would be left behind, so refuse as git-cl does
+	const isDir = realDirChecker(gitRoot);
+	const dirEntry = files.find(f => !gitStatusMap.has(f) && isDir(f));
+	if (dirEntry !== undefined) {
+		vscode.window.showErrorMessage(
+			`git-cl: Cannot stash changelist "${name}": "${dirEntry}" is a directory. Remove it from the changelist and add the files in it instead.`
+		);
+		return false;
+	}
 
 	for (const filePath of files) {
 		const status = gitStatusMap.get(filePath);
