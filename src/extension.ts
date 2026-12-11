@@ -436,9 +436,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				return;
 			}
 
+			// The old path of a staged rename is already staged (as the deletion)
+			// and no longer exists, so `git add` would reject it
 			const trackedFiles = files.filter(f => {
 				const status = gitStatusMap.get(f);
-				return status !== undefined && status !== '??';
+				return status !== undefined && status !== '??' && !isRenameSource(gitStatusMap, f);
 			});
 
 			if (trackedFiles.length === 0) {
@@ -1548,6 +1550,12 @@ async function unstashSingleChangelist(
 	// Checked before anything changes: the changelist could not be restored afterwards
 	try {
 		metadata.files.forEach(f => sanitizeFilePath(f, gitRoot));
+		// git-cl can store non-UTF-8 file names as lone surrogates, which Node
+		// cannot pass to Git unchanged; the stash would be applied without them
+		const unencodable = metadata.files.find(f => /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(f));
+		if (unencodable !== undefined) {
+			throw new Error(`the path ${JSON.stringify(unencodable)} is not valid UTF-8; unstash it with git cl unstash`);
+		}
 	} catch (e: unknown) {
 		vscode.window.showErrorMessage(`git-cl: Cannot unstash "${name}": ${e instanceof Error ? e.message : String(e)}`);
 		return 'failed';
