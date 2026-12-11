@@ -312,6 +312,17 @@ describe('applyStashedChangelist', () => {
 		expect(git('stash', 'list')).toContain('git-cl-stash:one:');
 	});
 
+	it('restores only the record\'s untracked files from the stash', async () => {
+		write('u1.txt', 'one\n');
+		write('u2.txt', 'two\n');
+		const { commit } = await stash('one', ['u1.txt', 'u2.txt'], true);
+		write('u2.txt', 'in the way\n');
+		const result = await applyStashedChangelist(commit, ['u1.txt'], ['u1.txt'], repo);
+		expect(result).toMatchObject({ outcome: 'applied', otherFiles: ['u2.txt'], stashKept: true });
+		expect(read('u1.txt')).toBe('one\n');
+		expect(read('u2.txt')).toBe('in the way\n');
+	});
+
 	it('filters the stash without a configured Git identity', async () => {
 		write('a.txt', 'mine\n');
 		write('b.txt', 'other\n');

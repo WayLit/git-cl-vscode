@@ -429,17 +429,35 @@ export async function stashCommitForFiles(stashRef: string, files: readonly stri
 		return (await execGit(['write-tree'], gitRoot, { env })).trim();
 	};
 
+	// The untracked files (a root commit): only those of the given files
+	const untrackedTree = async (): Promise<string | undefined> => {
+		const entries = await listTree(untrackedCommit!);
+		if (entries.length === 0) {
+			return undefined;
+		}
+		await execGit(['read-tree', '--empty'], gitRoot, { env });
+		await execGit(['update-index', '-z', '--index-info'], gitRoot, {
+			env, input: entries.map(e => `${e.mode} ${e.hash}\t${e.path}\0`).join(''),
+		});
+		return (await execGit(['write-tree'], gitRoot, { env })).trim();
+	};
+
 	let indexTree: string;
 	let workTree: string;
+	let filteredUntracked: string | undefined;
 	try {
 		indexTree = await treeWithFiles(indexCommit);
 		workTree = await treeWithFiles(stashRef);
+		filteredUntracked = untrackedCommit ? await untrackedTree() : undefined;
 	} finally {
 		fs.rmSync(tmpDir, { recursive: true, force: true });
 	}
+	const untrackedUnchanged = !untrackedCommit
+		|| filteredUntracked === await revParse(`${untrackedCommit}^{tree}`, gitRoot);
 
 	if (indexTree === await revParse(`${indexCommit}^{tree}`, gitRoot)
-		&& workTree === await revParse(`${stashRef}^{tree}`, gitRoot)) {
+		&& workTree === await revParse(`${stashRef}^{tree}`, gitRoot)
+		&& untrackedUnchanged) {
 		return stashRef;
 	}
 
@@ -459,7 +477,9 @@ export async function stashCommitForFiles(stashRef: string, files: readonly stri
 		(await execGit(['commit-tree', tree, ...parents.flatMap(p => ['-p', p]), '-m', message], gitRoot, { env: identityEnv })).trim();
 
 	const newIndex = await commitTree(indexTree, [base], 'git-cl: index of changelist');
-	const parents = [base, newIndex, ...(untrackedCommit ? [untrackedCommit] : [])];
+	const newUntracked = untrackedUnchanged ? untrackedCommit
+		: filteredUntracked && await commitTree(filteredUntracked, [], 'git-cl: untracked files of changelist');
+	const parents = [base, newIndex, ...(newUntracked ? [newUntracked] : [])];
 	return commitTree(workTree, parents, 'git-cl: changes of changelist');
 }
 
@@ -608,7 +628,7 @@ export type ApplyStashResult =
 		indexRestoreFailed: boolean;
 		/** The stash could not be limited to the changelist's files and was applied whole */
 		unfiltered: boolean;
-		/** Files outside the changelist that the stash also changes (not restored; the stash is kept) */
+		/** Files outside the changelist that the stash also changes (the stash is kept) */
 		otherFiles: string[];
 		/**
 		 * The stash was not dropped: its staged version of some files was not
@@ -715,7 +735,7 @@ export async function applyStashedChangelist(
 	// working tree), or changes to files outside the record
 	let otherFiles: string[] = [];
 	try {
-		otherFiles = unfiltered ? [] : await stashPathsOutside(stashCommit, files, gitRoot);
+		otherFiles = await stashPathsOutside(stashCommit, files, gitRoot);
 	} catch {
 		otherFiles = ['(could not be listed)'];
 	}

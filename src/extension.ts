@@ -1661,7 +1661,8 @@ async function unstashSingleChangelist(
 	const found = await findStashEntryUnambiguous(metadata, name, gitRoot);
 	// A record with neither commit nor message is matched by name alone,
 	// which another worktree's stash shares: confirm even a single match
-	const byNameOnly = !metadata.stash_commit && !metadata.stash_message;
+	const byNameOnly = !(typeof metadata.stash_commit === 'string' && metadata.stash_commit)
+		&& !(typeof metadata.stash_message === 'string' && metadata.stash_message);
 	const candidates = found && 'ambiguous' in found ? found.ambiguous : found && byNameOnly ? [found] : undefined;
 	let stashEntry = found && 'ambiguous' in found ? undefined : found;
 	if (candidates) {
@@ -1708,7 +1709,7 @@ async function unstashSingleChangelist(
 	} else {
 		if (result.otherFiles.length > 0) {
 			vscode.window.showWarningMessage(
-				`git-cl: The stash of "${name}" also holds changes to files outside the changelist, which were not restored. The stash is kept as ${stashRef}.`
+				`git-cl: The stash of "${name}" also holds changes to files outside the changelist${result.unfiltered ? '' : ', which were not restored'}. The stash is kept as ${stashRef}.`
 			);
 		}
 		if (result.notRestored.length > 0) {
