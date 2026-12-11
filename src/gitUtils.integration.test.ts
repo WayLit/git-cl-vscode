@@ -13,7 +13,6 @@ import {
 	findStashEntryUnambiguous,
 	dropStashCommit,
 	findOrphanedStashes,
-	findStashRef,
 	getGitStatus,
 	findStashEntry,
 	gitCommit,
@@ -231,15 +230,15 @@ describe('gitCommit against git', () => {
 	});
 });
 
-describe('findStashRef and findOrphanedStashes', () => {
+describe('findStashEntry and findOrphanedStashes', () => {
 	it('tells apart two stashes with the same message by their commit (#81)', async () => {
 		write('a.txt', 'first\n');
 		const first = await stash('one', ['a.txt']);
 		write('a.txt', 'second\n');
 		const second = await stash('one', ['a.txt']);
 		expect(first.message).toBe(second.message);
-		expect(await findStashRef({ stash_commit: first.commit, stash_message: first.message }, 'one', repo)).toBe('stash@{1}');
-		expect(await findStashRef({ stash_commit: second.commit, stash_message: second.message }, 'one', repo)).toBe('stash@{0}');
+		expect((await findStashEntry({ stash_commit: first.commit, stash_message: first.message }, 'one', repo))?.ref).toBe('stash@{1}');
+		expect((await findStashEntry({ stash_commit: second.commit, stash_message: second.message }, 'one', repo))?.ref).toBe('stash@{0}');
 	});
 
 	it('finds records whose stash was dropped outside git-cl', async () => {

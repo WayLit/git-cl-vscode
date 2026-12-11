@@ -105,7 +105,7 @@ export class StashStore {
 
 	/** Get metadata for a specific stashed changelist. */
 	getStash(name: string): Readonly<StashMetadata> | undefined {
-		return Object.prototype.hasOwnProperty.call(this.data, name) ? this.data[name] : undefined;
+		return this.data[name];
 	}
 
 	/** Get all stashed changelist names. */

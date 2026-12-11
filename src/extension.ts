@@ -441,16 +441,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			}
 
 			// Filter to tracked files only (skip untracked "??" files)
-			let gitStatusMap: Map<string, string>;
-			try {
-				gitStatusMap = await getGitStatus(gitRoot);
-			} catch {
-				vscode.window.showErrorMessage('git-cl: Failed to read git status.');
-				return;
-			}
-
 			// git add would mark a file with conflict markers as resolved
-			if (refuseOnMergeConflict(gitStatusMap, 'stage')) {
+			const gitStatusMap = await readStatusUnlessConflicted(gitRoot, 'stage');
+			if (!gitStatusMap) {
 				return;
 			}
 
@@ -499,15 +492,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
 			// Filter to files with staged changes only
 			// In git status --porcelain, first char is index status; non-space/non-? means staged
-			let gitStatusMap: Map<string, string>;
-			try {
-				gitStatusMap = await getGitStatus(gitRoot);
-			} catch {
-				vscode.window.showErrorMessage('git-cl: Failed to read git status.');
-				return;
-			}
-
-			if (refuseOnMergeConflict(gitStatusMap, 'unstage')) {
+			const gitStatusMap = await readStatusUnlessConflicted(gitRoot, 'unstage');
+			if (!gitStatusMap) {
 				return;
 			}
 
@@ -557,16 +543,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			}
 
 			// Filter to tracked files only (skip untracked "??" files)
-			let gitStatusMap: Map<string, string>;
-			try {
-				gitStatusMap = await getGitStatus(gitRoot);
-			} catch {
-				vscode.window.showErrorMessage('git-cl: Failed to read git status.');
-				return;
-			}
-
 			// The commit would take conflict markers in, or finish the merge unresolved
-			if (refuseOnMergeConflict(gitStatusMap, 'commit')) {
+			const gitStatusMap = await readStatusUnlessConflicted(gitRoot, 'commit');
+			if (!gitStatusMap) {
 				return;
 			}
 
@@ -748,14 +727,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				return;
 			}
 
-			let gitStatusMap: Map<string, string>;
-			try {
-				gitStatusMap = await getGitStatus(gitRoot);
-			} catch {
-				vscode.window.showErrorMessage('git-cl: Failed to read git status.');
-				return;
-			}
-			if (refuseOnMergeConflict(gitStatusMap, 'revert')) {
+			const gitStatusMap = await readStatusUnlessConflicted(gitRoot, 'revert');
+			if (!gitStatusMap) {
 				return;
 			}
 
@@ -999,12 +972,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				vscode.window.showErrorMessage('git-cl: Cannot create a branch from a detached HEAD. Check out a branch first.');
 				return;
 			}
-			const currentBranchLabel = currentBranch;
 
 			// Optionally prompt for base branch (defaults to current branch)
 			const baseBranch = await vscode.window.showInputBox({
-				prompt: `Base branch (leave empty for current: ${currentBranchLabel})`,
-				placeHolder: currentBranchLabel,
+				prompt: `Base branch (leave empty for current: ${currentBranch})`,
+				placeHolder: currentBranch,
 			});
 			// undefined = cancelled, empty string = use default
 			if (baseBranch === undefined) {
@@ -1137,9 +1109,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			if (unstashResult === 'failed') {
 				// Rollback: switch back to original branch, unstash everything
 				try {
-					if (currentBranch) {
-						await gitCheckoutExistingBranch(currentBranch, gitRoot);
-					}
+					await gitCheckoutExistingBranch(currentBranch, gitRoot);
 				} catch { /* best effort */ }
 				for (const stashedName of stashedByUs.reverse()) {
 					await unstashSingleChangelist(scmProvider, stashedName, gitRoot, true);
@@ -1474,15 +1444,8 @@ async function stashSingleChangelist(
 	}
 
 	// Get git status to categorize files
-	let gitStatusMap: Map<string, string>;
-	try {
-		gitStatusMap = await getGitStatus(gitRoot);
-	} catch {
-		vscode.window.showErrorMessage('git-cl: Failed to read git status.');
-		return false;
-	}
-
-	if (refuseOnMergeConflict(gitStatusMap, `stash "${name}"`)) {
+	const gitStatusMap = await readStatusUnlessConflicted(gitRoot, `stash "${name}"`);
+	if (!gitStatusMap) {
 		return false;
 	}
 
@@ -1534,13 +1497,11 @@ async function stashSingleChangelist(
 	}
 
 	// Unstash checks the saved paths with sanitizeFilePath; refuse now what it would refuse then
-	for (const f of files) {
-		try {
-			checkStashablePath(f, gitRoot);
-		} catch (e: unknown) {
-			vscode.window.showErrorMessage(`git-cl: Cannot stash changelist "${name}": ${e instanceof Error ? e.message : String(e)}`);
-			return false;
-		}
+	try {
+		files.forEach(f => checkStashablePath(f, gitRoot));
+	} catch (e: unknown) {
+		vscode.window.showErrorMessage(`git-cl: Cannot stash changelist "${name}": ${e instanceof Error ? e.message : String(e)}`);
+		return false;
 	}
 
 	// Git checks each path against the index, where the old path of a staged
@@ -1836,7 +1797,6 @@ async function unstashSingleChangelist(
 		vscode.window.showErrorMessage(`git-cl: Failed to unstash changelist "${name}": ${result.message}`);
 		return 'failed';
 	}
-	const conflicted = result.outcome === 'conflict';
 	if (result.outcome === 'conflict') {
 		// The changes are in the working tree with conflict markers; unstashing
 		// again would apply them twice, so the changelist is restored below and
@@ -1922,22 +1882,30 @@ async function unstashSingleChangelist(
 		}
 	}
 
-	return conflicted ? 'conflict' : 'ok';
+	return result.outcome === 'conflict' ? 'conflict' : 'ok';
 }
 
 /**
- * Refuse an operation while files have unresolved merge conflicts, as git-cl
- * does for stage, unstage, commit, stash and revert. Returns true if refused.
+ * The git status, or undefined (with an error shown) if it cannot be read or
+ * files have unresolved merge conflicts: git-cl refuses to stage, unstage,
+ * commit, stash or revert then.
  */
-function refuseOnMergeConflict(status: ReadonlyMap<string, string>, operation: string): boolean {
+async function readStatusUnlessConflicted(gitRoot: string, operation: string): Promise<Map<string, string> | undefined> {
+	let status: Map<string, string>;
+	try {
+		status = await getGitStatus(gitRoot);
+	} catch {
+		vscode.window.showErrorMessage('git-cl: Failed to read git status.');
+		return undefined;
+	}
 	const conflicts = findMergeConflicts(status);
 	if (conflicts.length === 0) {
-		return false;
+		return status;
 	}
 	vscode.window.showErrorMessage(
 		`git-cl: Cannot ${operation} while merge conflicts are unresolved: ${conflicts.slice(0, 5).join(', ')}${conflicts.length > 5 ? ', ...' : ''}. Resolve them and mark them resolved with git add, or abort the merge.`
 	);
-	return true;
+	return undefined;
 }
 
 /**

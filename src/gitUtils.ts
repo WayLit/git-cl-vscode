@@ -2,6 +2,7 @@ import { execFile } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { realDirChecker } from './changelistStore';
 
 /** Result of parsing git status --porcelain output */
 export type GitStatusMap = Map<string, string>;
@@ -45,7 +46,6 @@ export interface DiffOptions {
  */
 function execGit(args: string[], cwd: string, options: ExecOptions = {}): Promise<string> {
 	// Paths are always exact: an inherited GIT_ICASE_PATHSPECS would add icase
-	// even to :(literal) pathspecs, which some commands (ls-tree) reject
 	// even to :(literal) pathspecs, which some commands (ls-tree) reject; an
 	// inherited GIT_LITERAL_PATHSPECS would read the :(literal) prefix as part
 	// of the name (Git accepts more spellings of "true" than can be matched)
@@ -57,25 +57,22 @@ function execGit(args: string[], cwd: string, options: ExecOptions = {}): Promis
 		const child = execFile('git', args, { cwd, env, maxBuffer: 512 * 1024 * 1024 }, (error, stdout, stderr) => {
 			if (error) {
 				const msg = stderr.trim() || stdout.trim() || error.message;
-				reject(new GitError(`git ${args[0]} failed: ${msg}`, `${stdout}\n${stderr}`));
+				reject(new Error(`git ${args[0]} failed: ${msg}`));
 				return;
 			}
 			resolve(stdout);
 		});
 		if (options.input !== undefined) {
 			// Git may exit before reading it all (EPIPE): a failure, not a crash
-			child.stdin?.on('error', e => reject(new GitError(`git ${args[0]} failed: could not write its input (${e.message})`, '')));
+			child.stdin?.on('error', e => reject(new Error(`git ${args[0]} failed: could not write its input (${e.message})`)));
 			child.stdin?.end(options.input);
 		}
 	});
 }
 
-/** A failed git command, with everything it printed. */
-export class GitError extends Error {
-	constructor(message: string, readonly output: string) {
-		super(message);
-		this.name = 'GitError';
-	}
+/** The NUL-separated entries a git command prints with -z. */
+async function execGitList(args: string[], cwd: string): Promise<string[]> {
+	return (await execGit(args, cwd)).split('\0').filter(Boolean);
 }
 
 /** A path Git printed on a line of its own: only the line ending is removed, as a path may end in a space. */
@@ -120,6 +117,11 @@ export async function getGitDir(cwd: string): Promise<string> {
 	return path.resolve(cwd, outputPath(output));
 }
 
+/** Absolute path of a file in the git directory, as `git rev-parse --git-path` resolves it. */
+async function getGitPath(name: string, cwd: string): Promise<string> {
+	return path.resolve(cwd, outputPath(await execGit(['rev-parse', '--git-path', name], cwd)));
+}
+
 /**
  * Parse the output of `git status --porcelain -z` into a map of
  * file path → 2-character status code (e.g., " M", "??", "A ").
@@ -149,10 +151,10 @@ export function parseGitStatus(output: string): GitStatusMap {
 			const origPath = fields[i++];
 			if (status.startsWith('R') && origPath) {
 				renames.set(filePath, origPath);
-			}
-			if (status.startsWith('R') && origPath && !result.has(origPath)) {
-				result.set(origPath, 'D ');
-				renameSources.add(origPath);
+				if (!result.has(origPath)) {
+					result.set(origPath, 'D ');
+					renameSources.add(origPath);
+				}
 			}
 		}
 		result.set(filePath, status);
@@ -165,7 +167,7 @@ const renameSourcesByStatus = new WeakMap<ReadonlyMap<string, string>, Set<strin
 const renamesByStatus = new WeakMap<ReadonlyMap<string, string>, Map<string, string>>();
 
 /** Staged renames in a parsed status: new path → old path. */
-export function getRenames(status: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
+function getRenames(status: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
 	return renamesByStatus.get(status) ?? new Map();
 }
 
@@ -214,13 +216,11 @@ export async function getGitStatus(gitRoot: string): Promise<GitStatusMap> {
  * status map lists as untracked.
  */
 export async function getStagedPaths(gitRoot: string): Promise<Set<string>> {
-	let output: string;
 	try {
-		output = await execGit(['diff', '--cached', '--name-only', '-z', '--no-renames', '--ignore-submodules=none'], gitRoot);
+		return new Set(await execGitList(['diff', '--cached', '--name-only', '-z', '--no-renames', '--ignore-submodules=none'], gitRoot));
 	} catch {
-		output = await execGit(['ls-files', '-z'], gitRoot); // no HEAD yet
+		return new Set(await execGitList(['ls-files', '-z'], gitRoot)); // no HEAD yet
 	}
-	return new Set(output.split('\0').filter(Boolean));
 }
 
 /** Unmerged status codes, as git-status(1) lists them. */
@@ -241,8 +241,7 @@ export async function getPathsInHead(files: readonly string[], gitRoot: string):
 		return new Set();
 	}
 	try {
-		const output = await execGit(['ls-tree', '-r', '-z', '--name-only', 'HEAD', '--', ...literalPathspecs(files)], gitRoot);
-		return new Set(output.split('\0').filter(Boolean));
+		return new Set(await execGitList(['ls-tree', '-r', '-z', '--name-only', 'HEAD', '--', ...literalPathspecs(files)], gitRoot));
 	} catch {
 		return new Set();
 	}
@@ -311,8 +310,7 @@ export async function gitCommit(files: string[], message: string, gitRoot: strin
 		// progress. Its commit must take the whole index: allowed only if the
 		// changelist holds every change, so nothing else is committed with it.
 		// The state files themselves: rev-parse would also accept a branch named MERGE_HEAD
-		const statePaths = await Promise.all(['MERGE_HEAD', 'CHERRY_PICK_HEAD'].map(async name =>
-			path.resolve(gitRoot, outputPath(await execGit(['rev-parse', '--git-path', name], gitRoot)))));
+		const statePaths = await Promise.all(['MERGE_HEAD', 'CHERRY_PICK_HEAD'].map(name => getGitPath(name, gitRoot)));
 		if (!statePaths.some(p => fs.existsSync(p))) {
 			throw e;
 		}
@@ -324,9 +322,8 @@ export async function gitCommit(files: string[], message: string, gitRoot: strin
 		// Only staged content goes into a whole-index commit: check the index itself
 		// (git status may show a staged deletion as untracked when the file is back)
 		const status = await getGitStatus(gitRoot);
-		const staged = (await execGit(['diff', '--cached', '--name-only', '-z', '--no-renames', '--ignore-submodules=none'], gitRoot)).split('\0').filter(Boolean);
 		const inFiles = new Set(files);
-		const outside = staged.filter(p => !inFiles.has(p));
+		const outside = [...await getStagedPaths(gitRoot)].filter(p => !inFiles.has(p));
 		if (outside.length > 0) {
 			throw new Error(
 				`A merge or cherry-pick is in progress, so the commit must include all changes, also outside the changelist: ${outside.slice(0, 5).join(', ')}${outside.length > 5 ? ', ...' : ''}. Finish it with git commit.`
@@ -338,7 +335,7 @@ export async function gitCommit(files: string[], message: string, gitRoot: strin
 		const toAdd = files.filter(f => !isRenameSource(status, f));
 		// If the commit fails (a hook, signing), the index is put back: it may
 		// hold a staged resolution that differs from the work tree
-		const indexFile = path.resolve(gitRoot, outputPath(await execGit(['rev-parse', '--git-path', 'index'], gitRoot)));
+		const indexFile = await getGitPath('index', gitRoot);
 		const saved = `${indexFile}.git-cl-${process.pid}-${Date.now()}`;
 		fs.copyFileSync(indexFile, saved);
 		try {
@@ -386,20 +383,6 @@ export async function gitStashPush(message: string, gitRoot: string, files?: str
 		args.push('--', ...literalPathspecs(files));
 	}
 	await execGit(args, gitRoot);
-}
-
-/**
- * Drops a specific stash reference (e.g., "stash@{0}").
- */
-export async function gitStashDrop(ref: string, gitRoot: string): Promise<void> {
-	await execGit(['stash', 'drop', ref], gitRoot);
-}
-
-/**
- * Pops a specific stash reference (e.g., "stash@{0}").
- */
-export async function gitStashPop(ref: string, gitRoot: string): Promise<void> {
-	await execGit(['stash', 'pop', ref], gitRoot);
 }
 
 /**
@@ -458,11 +441,6 @@ export async function findStashEntryUnambiguous(record: StashIdentity, name: str
 	const entries = (await gitStashList(gitRoot) ?? []).filter(e => stashEntryMatches(e, record, name));
 	const byCommit = typeof record.stash_commit === 'string' && record.stash_commit;
 	return !byCommit && new Set(entries.map(e => e.commit)).size > 1 ? { ambiguous: entries } : entries[0];
-}
-
-/** Find the current reference (e.g. "stash@{2}") of a stash record's stash. */
-export async function findStashRef(record: StashIdentity, name: string, gitRoot: string): Promise<string | undefined> {
-	return (await findStashEntry(record, name, gitRoot))?.ref;
 }
 
 /**
@@ -658,15 +636,11 @@ export async function restoreIndexFromStash(
 	// An untracked directory stands for the files under it that the stash added
 	const expanded: string[] = [];
 	for (const f of untrackedFiles) {
-		let isDir = f.endsWith('/');
-		try {
-			isDir = isDir || fs.lstatSync(path.join(gitRoot, f)).isDirectory();
-		} catch { /* missing: not a directory */ }
-		if (!isDir) {
+		if (!f.endsWith('/') && !realDirChecker(gitRoot)(f)) {
 			expanded.push(f);
 			continue;
 		}
-		const list = async (commit: string) => (await execGit(['ls-tree', '-r', '-z', '--name-only', commit, '--', ...literalPathspecs([f])], gitRoot)).split('\0').filter(Boolean);
+		const list = (commit: string) => execGitList(['ls-tree', '-r', '-z', '--name-only', commit, '--', ...literalPathspecs([f])], gitRoot);
 		const inBase = new Set(await list(`${stashRef}^1`));
 		const added = [...await list(`${stashRef}^2`),
 			...(await revParse(`${stashRef}^3`, gitRoot) !== undefined ? await list(`${stashRef}^3`) : [])];
@@ -687,7 +661,7 @@ export async function restoreIndexFromStash(
 	// file restored where a directory was) would also undo the staged
 	// deletions under it
 	const inIndex = stillStaged.length === 0 ? new Set<string>()
-		: new Set((await execGit(['ls-files', '-z', '--', ...literalPathspecs(stillStaged)], gitRoot)).split('\0').filter(Boolean));
+		: new Set(await execGitList(['ls-files', '-z', '--', ...literalPathspecs(stillStaged)], gitRoot));
 	const toUnstage = stillStaged.filter(f => inIndex.has(f));
 	if (toUnstage.length > 0) {
 		await execGit(['reset', '--quiet', '--', ...literalPathspecs(toUnstage)], gitRoot);
@@ -704,14 +678,8 @@ export async function restoreIndexFromStash(
  * Such a path is not counted while the index still holds what the stash does.
  */
 async function stashPathsOutside(stashCommit: string, files: readonly string[], gitRoot: string): Promise<string[]> {
-	const names = async (args: string[]) => (await execGit(args, gitRoot)).split('\0').filter(Boolean);
-	const untracked = new Set(await revParse(`${stashCommit}^3`, gitRoot) !== undefined
-		? await names(['ls-tree', '-r', '-z', '--name-only', `${stashCommit}^3`]) : []);
-	const paths = new Set([
-		...await names(['diff', '--name-only', '-z', '--no-renames', '--ignore-submodules=none', `${stashCommit}^1`, stashCommit]),
-		...await names(['diff', '--name-only', '-z', '--no-renames', '--ignore-submodules=none', `${stashCommit}^1`, `${stashCommit}^2`]),
-		...untracked,
-	]);
+	const names = (args: string[]) => execGitList(args, gitRoot);
+	const { paths, untracked } = await stashChangedPaths(stashCommit, gitRoot);
 	const inFiles = (p: string) => files.some(f => p === f || p.startsWith(f.endsWith('/') ? f : f + '/'));
 	const outside = [...paths].filter(p => !inFiles(p));
 	const tracked = outside.filter(p => !untracked.has(p));
@@ -733,9 +701,11 @@ async function stashPathsOutside(stashCommit: string, files: readonly string[], 
 	};
 	// ls-tree: "<mode> <type> <hash>\t<path>"; ls-files -s: "<mode> <hash> <stage>\t<path>"
 	const fromTree = ([mode, , hash]: string[]) => `${mode} ${hash}`;
-	const workTree = await entries(['ls-tree', '-r', '-z', stashCommit], fromTree);
-	const staged = await entries(['ls-tree', '-r', '-z', `${stashCommit}^2`], fromTree);
-	const index = await entries(['ls-files', '-s', '-z'], ([mode, hash, stage]) => stage === '0' ? `${mode} ${hash}` : undefined);
+	const [workTree, staged, index] = await Promise.all([
+		entries(['ls-tree', '-r', '-z', stashCommit], fromTree),
+		entries(['ls-tree', '-r', '-z', `${stashCommit}^2`], fromTree),
+		entries(['ls-files', '-s', '-z'], ([mode, hash, stage]) => stage === '0' ? `${mode} ${hash}` : undefined),
+	]);
 	return outside.filter(p => untracked.has(p)
 		|| workTree.get(p) !== staged.get(p)
 		|| staged.get(p) !== index.get(p));
@@ -743,14 +713,23 @@ async function stashPathsOutside(stashCommit: string, files: readonly string[], 
 
 /** Whether a stash changes any of the given paths: in the work tree, the index or as untracked files. */
 async function stashTouchesFiles(stashCommit: string, files: readonly string[], gitRoot: string): Promise<boolean> {
-	const spec = ['--', ...literalPathspecs(files)];
-	const changed = async (args: string[]) => (await execGit([...args, ...spec], gitRoot)).length > 0;
-	if (await changed(['diff', '--name-only', '-z', '--no-renames', '--ignore-submodules=none', `${stashCommit}^1`, stashCommit])
-		|| await changed(['diff', '--name-only', '-z', '--no-renames', '--ignore-submodules=none', `${stashCommit}^1`, `${stashCommit}^2`])) {
-		return true;
-	}
-	return await revParse(`${stashCommit}^3`, gitRoot) !== undefined
-		&& await changed(['ls-tree', '-r', '-z', '--name-only', `${stashCommit}^3`]);
+	return (await stashChangedPaths(stashCommit, gitRoot, ['--', ...literalPathspecs(files)])).paths.size > 0;
+}
+
+/**
+ * Paths a stash changes (in the work tree, the index or as untracked files),
+ * limited to a pathspec if one is given; `untracked` holds the last kind.
+ */
+async function stashChangedPaths(stashCommit: string, gitRoot: string, spec: readonly string[] = []): Promise<{ paths: Set<string>; untracked: Set<string> }> {
+	const names = (args: string[]) => execGitList([...args, ...spec], gitRoot);
+	const diff = (to: string) => names(['diff', '--name-only', '-z', '--no-renames', '--ignore-submodules=none', `${stashCommit}^1`, to]);
+	const [inWorkTree, inIndex, untrackedList] = await Promise.all([
+		diff(stashCommit),
+		diff(`${stashCommit}^2`),
+		revParse(`${stashCommit}^3`, gitRoot).then(c => c !== undefined ? names(['ls-tree', '-r', '-z', '--name-only', `${stashCommit}^3`]) : []),
+	]);
+	const untracked = new Set(untrackedList);
+	return { paths: new Set([...inWorkTree, ...inIndex, ...untracked]), untracked };
 }
 
 /**
@@ -881,8 +860,7 @@ export async function applyStashedChangelist(
 	// Files staged before applying (only possible when forced) keep their index entry
 	let alreadyStaged = new Set<string>();
 	try {
-		const out = await execGit(['diff', '--cached', '--name-only', '-z', '--no-renames', '--ignore-submodules=none', '--', ...literalPathspecs(files)], gitRoot);
-		alreadyStaged = new Set(out.split('\0').filter(Boolean));
+		alreadyStaged = new Set(await execGitList(['diff', '--cached', '--name-only', '-z', '--no-renames', '--ignore-submodules=none', '--', ...literalPathspecs(files)], gitRoot));
 	} catch {
 		// No HEAD yet, or similar: nothing can be staged against it
 	}
@@ -891,10 +869,10 @@ export async function applyStashedChangelist(
 	// has applied the tracked changes; check first, so a refusal changes nothing
 	try {
 		if (await revParse(`${toApply}^3`, gitRoot) !== undefined) {
-			const untracked = (await execGit(['ls-tree', '-r', '-z', '--name-only', `${toApply}^3`], gitRoot)).split('\0').filter(Boolean);
+			const untracked = await execGitList(['ls-tree', '-r', '-z', '--name-only', `${toApply}^3`], gitRoot);
 			// Git applies the tracked part first: files it deletes are not in the way
-			const deleted = new Set((await execGit(['diff', '--name-only', '-z', '--no-renames', '--ignore-submodules=none',
-				'--diff-filter=D', `${toApply}^1`, toApply], gitRoot)).split('\0').filter(Boolean));
+			const deleted = new Set(await execGitList(['diff', '--name-only', '-z', '--no-renames', '--ignore-submodules=none',
+				'--diff-filter=D', `${toApply}^1`, toApply], gitRoot));
 			// Git removes a directory only when deleting its last tracked file: an
 			// empty directory (or one with other files) stays in the way
 			const allFilesDeleted = (dir: string): boolean => {

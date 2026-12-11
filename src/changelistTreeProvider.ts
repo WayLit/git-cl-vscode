@@ -178,6 +178,8 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 			return;
 		}
 
+		// Independent of the status: read the stash list meanwhile
+		const orphanedStashes = findOrphanedStashes(this.stashStore.getAll(), this.gitRoot);
 		let gitStatus: GitStatusMap;
 		let gitStatusOk = true;
 		try {
@@ -197,7 +199,7 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 		this.cachedGitStatus = gitStatus;
 		// Without a git status every entry would look stale, so don't offer to prune
 		const hasStale = (gitStatusOk && Object.keys(findStaleEntries(this.cachedChangelists, gitStatus, realDirChecker(this.gitRoot))).length > 0)
-			|| (await findOrphanedStashes(this.cachedStashData, this.gitRoot)).length > 0;
+			|| (await orphanedStashes).length > 0;
 		if (seq !== this.refreshSeq) {
 			return;
 		}

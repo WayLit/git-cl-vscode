@@ -12,8 +12,6 @@ import {
 	gitCommit,
 	gitDiff,
 	gitStashPush,
-	gitStashDrop,
-	gitStashPop,
 	gitStashList,
 	getCurrentBranch,
 	gitCheckoutBranch,
@@ -365,36 +363,6 @@ describe('gitStashPush', () => {
 		expect(mockedExecFile).toHaveBeenCalledWith(
 			'git',
 			['stash', 'push', '-m', 'msg', '--include-untracked', '--', ':(literal)a.ts'],
-			expect.objectContaining({ cwd: '/project' }),
-			expect.any(Function)
-		);
-	});
-});
-
-// ── gitStashDrop ────────────────────────────────────────────────────────────
-
-describe('gitStashDrop', () => {
-	it('calls git stash drop with ref', async () => {
-		mockExecSuccess('');
-		await gitStashDrop('stash@{0}', '/project');
-		expect(mockedExecFile).toHaveBeenCalledWith(
-			'git',
-			['stash', 'drop', 'stash@{0}'],
-			expect.objectContaining({ cwd: '/project' }),
-			expect.any(Function)
-		);
-	});
-});
-
-// ── gitStashPop ─────────────────────────────────────────────────────────────
-
-describe('gitStashPop', () => {
-	it('calls git stash pop with ref', async () => {
-		mockExecSuccess('');
-		await gitStashPop('stash@{1}', '/project');
-		expect(mockedExecFile).toHaveBeenCalledWith(
-			'git',
-			['stash', 'pop', 'stash@{1}'],
 			expect.objectContaining({ cwd: '/project' }),
 			expect.any(Function)
 		);
