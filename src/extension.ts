@@ -1,9 +1,9 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
-import { getGitRoot, getGitDir, getGitCommonDir, getGitStatus, gitAdd, gitReset, gitCommit, gitCheckout, gitStashPush, getCurrentBranch, gitCheckoutBranch, gitBranchExists, gitCheckoutExistingBranch, findStashEntry, findStashEntryUnambiguous, findOrphanedStashes, applyStashedChangelist, dropStashCommit, isRenameSource, findSplitRenames } from './gitUtils';
+import { getGitRoot, getGitDir, getGitCommonDir, getGitStatus, gitAdd, gitReset, gitCommit, gitCheckout, gitStashPush, getCurrentBranch, gitCheckoutBranch, gitBranchExists, gitCheckoutExistingBranch, findStashEntry, findStashEntryUnambiguous, findOrphanedStashes, applyStashedChangelist, dropStashCommit, isRenameSource, findSplitRenames, findMergeConflicts, getPathsInHead, isValidBranchName } from './gitUtils';
 import { ChangelistTreeDataProvider, TreeNode, ViewMode } from './changelistTreeProvider';
-import { findStaleEntries, sanitizeFilePath, validateChangelistName } from './changelistStore';
+import { findStaleEntries, realDirChecker, sanitizeFilePath, validateChangelistName } from './changelistStore';
 import { FileCategories, StashMetadata, describeStashOrigin } from './stashStore';
 import { MetadataLoadError } from './metadataFile';
 
@@ -161,7 +161,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			vscode.window.showErrorMessage('git-cl: Failed to read git status.');
 			return;
 		}
-		const stale = findStaleEntries(store.getAll(), gitStatusMap);
+		const stale = findStaleEntries(store.getAll(), gitStatusMap, realDirChecker(gitRoot));
 		const count = Object.values(stale).reduce((n, files) => n + files.length, 0) + orphaned.length;
 		if (count === 0) {
 			vscode.window.showInformationMessage('git-cl: Nothing to prune.');
@@ -221,8 +221,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			}
 
 			try {
+				// Reloaded: git-cl may have changed the files while the picker was open
 				const store = scmProvider.getChangelistStore();
-				store.addFiles(changelistName, filePaths, scmProvider.getStashStore());
+				store.load();
+				const stashStore = scmProvider.getStashStore();
+				stashStore.load();
+				store.addFiles(changelistName, filePaths, stashStore);
 				store.save();
 			} catch (e: unknown) {
 				const msg = e instanceof Error ? e.message : String(e);
@@ -244,6 +248,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
 			try {
 				const store = scmProvider.getChangelistStore();
+				store.load();
 				for (const filePath of filePaths) {
 					const clName = store.findChangelist(filePath);
 					if (clName) {
@@ -405,6 +410,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			}
 
 			try {
+				store.load();
 				store.deleteAll();
 				store.save();
 			} catch (e: unknown) {
@@ -443,11 +449,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				return;
 			}
 
-			// The old path of a staged rename is already staged (as the deletion)
-			// and no longer exists, so `git add` would reject it
+			// git add would mark a file with conflict markers as resolved
+			if (refuseOnMergeConflict(gitStatusMap, 'stage')) {
+				return;
+			}
+
+			// A staged deletion (the old path of a staged rename too) is staged
+			// already and no longer exists, so `git add` would reject it
 			const trackedFiles = files.filter(f => {
 				const status = gitStatusMap.get(f);
-				return status !== undefined && status !== '??' && !isRenameSource(gitStatusMap, f);
+				return status !== undefined && status !== '??' && status !== 'D ' && !isRenameSource(gitStatusMap, f);
 			});
 
 			if (trackedFiles.length === 0) {
@@ -493,6 +504,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				gitStatusMap = await getGitStatus(gitRoot);
 			} catch {
 				vscode.window.showErrorMessage('git-cl: Failed to read git status.');
+				return;
+			}
+
+			if (refuseOnMergeConflict(gitStatusMap, 'unstage')) {
 				return;
 			}
 
@@ -550,13 +565,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				return;
 			}
 
+			// The commit would take conflict markers in, or finish the merge unresolved
+			if (refuseOnMergeConflict(gitStatusMap, 'commit')) {
+				return;
+			}
+
 			const trackedFiles = files.filter(f => {
 				const status = gitStatusMap.get(f);
 				return status !== undefined && status !== '??';
 			});
 
 			if (trackedFiles.length === 0) {
-				vscode.window.showErrorMessage(
+				vscode.window.showInformationMessage(
 					`git-cl: No tracked files to commit in changelist "${name}".`
 				);
 				return;
@@ -618,8 +638,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				return;
 			}
 
-			// Delete the changelist after commit (default behavior)
+			// Delete the changelist after commit (default behavior). Reloaded:
+			// the file may have changed while the prompts were open
 			try {
+				store.load();
 				store.deleteChangelist(name);
 				store.save();
 			} catch (e: unknown) {
@@ -726,9 +748,36 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				return;
 			}
 
+			let gitStatusMap: Map<string, string>;
+			try {
+				gitStatusMap = await getGitStatus(gitRoot);
+			} catch {
+				vscode.window.showErrorMessage('git-cl: Failed to read git status.');
+				return;
+			}
+			if (refuseOnMergeConflict(gitStatusMap, 'revert')) {
+				return;
+			}
+
+			// As git-cl: only files in HEAD can be reverted to it. Untracked and
+			// newly added files are skipped (and kept), not deleted.
+			const inHead = await getPathsInHead(files, gitRoot);
+			const toRevert = files.filter(f => inHead.has(f) && gitStatusMap.has(f));
+			const skipped = files.filter(f => !inHead.has(f) && gitStatusMap.has(f));
+			const skippedNote = skipped.length > 0
+				? ` ${skipped.length} file(s) not in HEAD (untracked or newly added) are skipped and kept: ${skipped.slice(0, 5).join(', ')}${skipped.length > 5 ? ', ...' : ''}.`
+				: '';
+
+			if (toRevert.length === 0) {
+				vscode.window.showInformationMessage(
+					`git-cl: No files with changes to revert to HEAD in "${name}".${skippedNote}`
+				);
+				return;
+			}
+
 			// Confirmation dialog — warns about data loss
 			const answer = await vscode.window.showWarningMessage(
-				`Revert ${files.length} file(s) in changelist "${name}" to HEAD? This will discard all uncommitted changes and cannot be undone.`,
+				`Revert ${toRevert.length} file(s) in changelist "${name}" to HEAD? This will discard all uncommitted changes to them and cannot be undone.${skippedNote}`,
 				{ modal: true },
 				'Revert',
 				'Revert & Delete Changelist'
@@ -739,16 +788,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			}
 
 			try {
-				await gitCheckout([...files], gitRoot);
+				await gitCheckout(toRevert, gitRoot);
 			} catch (e: unknown) {
 				const msg = e instanceof Error ? e.message : String(e);
 				vscode.window.showErrorMessage(`git-cl: Revert failed: ${msg}`);
 				return;
 			}
 
-			// Delete the changelist if requested
+			// Delete the changelist if requested (reloaded: the prompt was open)
 			if (answer === 'Revert & Delete Changelist') {
 				try {
+					store.load();
 					store.deleteChangelist(name);
 					store.save();
 				} catch (e: unknown) {
@@ -759,7 +809,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
 			await scmProvider.refresh();
 			vscode.window.showInformationMessage(
-				`git-cl: Reverted ${files.length} file(s) in "${name}" to HEAD.`
+				`git-cl: Reverted ${toRevert.length} file(s) in "${name}" to HEAD.`
 			);
 		}
 	);
@@ -788,7 +838,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		async () => {
 			const store = scmProvider.getChangelistStore();
 			store.load();
-			const names = [...store.getNames()];
+			// By name, as git-cl stashes them
+			const names = [...store.getNames()].sort();
 
 			if (names.length === 0) {
 				vscode.window.showInformationMessage('git-cl: No changelists to stash.');
@@ -859,7 +910,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		async () => {
 			const stashStore = scmProvider.getStashStore();
 			stashStore.load();
-			const names = [...stashStore.getNames()];
+			// Oldest first, as git-cl unstashes them
+			const stamp = (n: string) => String(stashStore.getStash(n)?.timestamp ?? '');
+			const names = [...stashStore.getNames()].sort((a, b) => stamp(a).localeCompare(stamp(b)));
 
 			if (names.length === 0) {
 				vscode.window.showInformationMessage('git-cl: No stashed changelists to unstash.');
@@ -909,14 +962,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 					if (!value || value.trim().length === 0) {
 						return 'Branch name cannot be empty';
 					}
-					// Basic branch name validation
-					if (/[\s~^:?*\[\\]/.test(value)) {
-						return 'Branch name contains invalid characters';
+					// Git's own rules, checked before anything is stashed
+					if (!await isValidBranchName(value, gitRoot)) {
+						return 'Not a valid branch name (see git help check-ref-format)';
 					}
 					return null;
 				},
 			});
 			if (!branchName) {
+				return;
+			}
+
+			if (!await isValidBranchName(branchName, gitRoot)) {
+				vscode.window.showErrorMessage(`git-cl: "${branchName}" is not a valid branch name.`);
 				return;
 			}
 
@@ -936,7 +994,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				return;
 			}
 
-			const currentBranchLabel = currentBranch ?? 'HEAD';
+			// As git-cl: rolling back would have no branch to return to
+			if (currentBranch === null) {
+				vscode.window.showErrorMessage('git-cl: Cannot create a branch from a detached HEAD. Check out a branch first.');
+				return;
+			}
+			const currentBranchLabel = currentBranch;
 
 			// Optionally prompt for base branch (defaults to current branch)
 			const baseBranch = await vscode.window.showInputBox({
@@ -971,22 +1034,39 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				}
 			}
 
-			// Check for unassigned uncommitted changes
+			// Check for unassigned uncommitted changes. Untracked files are not
+			// touched by a branch switch: they stay and come along, as in git-cl.
 			const unassigned: string[] = [];
-			for (const [filePath] of gitStatusMap) {
-				if (!assignedFiles.has(filePath) && !stashedFiles.has(filePath) && !isRenameSource(gitStatusMap, filePath)) {
+			for (const [filePath, status] of gitStatusMap) {
+				if (status !== '??' && !assignedFiles.has(filePath) && !stashedFiles.has(filePath) && !isRenameSource(gitStatusMap, filePath)) {
 					unassigned.push(filePath);
 				}
 			}
 
 			if (unassigned.length > 0) {
 				const answer = await vscode.window.showWarningMessage(
-					`There are ${unassigned.length} unassigned uncommitted file(s) that would be lost during branch creation. Please assign them to a changelist first, or commit/stash them.\n\nFiles: ${unassigned.slice(0, 5).join(', ')}${unassigned.length > 5 ? '...' : ''}`,
+					`There are ${unassigned.length} uncommitted change(s) not in any changelist, which would move to the new branch unnoticed. Please assign them to a changelist first, or commit/stash them.\n\nFiles: ${unassigned.slice(0, 5).join(', ')}${unassigned.length > 5 ? '...' : ''}`,
 					{ modal: true },
 					'Cancel'
 				);
 				// Only option is cancel (or dismiss)
 				return;
+			}
+
+			// git stash records the whole index, so with several changelists a
+			// staged file goes into every stash made while it is staged; git-cl
+			// refuses, and so does this (the extra copies would keep stashes)
+			const active = store.getNames().filter(n => store.getFiles(n).length > 0);
+			if (active.length > 1) {
+				const staged = active.flatMap(n => store.getFiles(n)
+					.filter(f => { const st = gitStatusMap.get(f); return st !== undefined && st[0] !== ' ' && st[0] !== '?'; })
+					.map(f => `${f} (${n})`));
+				if (staged.length > 0) {
+					vscode.window.showErrorMessage(
+						`git-cl: Cannot create the branch: it stashes every active changelist, and staged files would go into each of those stashes. Unstage them first: ${staged.slice(0, 5).join(', ')}${staged.length > 5 ? ', ...' : ''}.`
+					);
+					return;
+				}
 			}
 
 			// Stash all active changelists
@@ -1253,10 +1333,13 @@ async function pickChangelist(
 	}
 
 	if (picked.label === createNewLabel) {
+		const stashStore = scmProvider.getStashStore();
+		stashStore.load();
 		const name = await vscode.window.showInputBox({
 			prompt: 'Enter changelist name',
 			placeHolder: 'my-feature',
-			validateInput: value => validateChangelistName(value),
+			validateInput: value => validateChangelistName(value)
+				?? (stashStore.getStash(value) ? `Changelist "${value}" is stashed. Unstash it first, or choose another name.` : null),
 		});
 		return name ?? undefined;
 	}
@@ -1346,6 +1429,7 @@ async function deleteChangelistWithConfirmation(
 	}
 
 	try {
+		store.load(); // the file may have changed while the prompt was open
 		store.deleteChangelist(name);
 		store.save();
 	} catch (e: unknown) {
@@ -1385,6 +1469,10 @@ async function stashSingleChangelist(
 		gitStatusMap = await getGitStatus(gitRoot);
 	} catch {
 		vscode.window.showErrorMessage('git-cl: Failed to read git status.');
+		return false;
+	}
+
+	if (refuseOnMergeConflict(gitStatusMap, `stash "${name}"`)) {
 		return false;
 	}
 
@@ -1512,14 +1600,24 @@ async function stashSingleChangelist(
 		store.deleteChangelist(name);
 		store.save();
 	} catch (e: unknown) {
-		// Rollback: remove from stash store and bring the changes back
+		// Rollback: remove from stash store and bring the changes back. The
+		// changes come back even if the record cannot be removed: the
+		// changelist is still active, so they belong in the working tree.
+		const msg = e instanceof Error ? e.message : String(e);
+		let recordKept = false;
 		try {
+			stashStore.load();
 			stashStore.removeStash(name);
 			stashStore.save();
-			await applyStashedChangelist(created.commit, stashableFiles, fileCategories.untracked, gitRoot);
-		} catch { /* best effort */ }
-		const msg = e instanceof Error ? e.message : String(e);
-		vscode.window.showErrorMessage(`git-cl: Failed to update changelist data: ${msg}`);
+		} catch {
+			recordKept = true;
+		}
+		const undo = await applyStashedChangelist(created.commit, stashableFiles, fileCategories.untracked, gitRoot);
+		const where = undo.outcome === 'applied'
+			? 'Your changes were restored.'
+			: `Your changes are in the stash "${stashMessage}" (see "git stash list").`;
+		const record = recordKept ? ` Its stash record could not be removed either; "Prune Changelists" removes it once its stash is gone.` : '';
+		vscode.window.showErrorMessage(`git-cl: Failed to update changelist data: ${msg} ${where}${record}`);
 		return false;
 	}
 
@@ -1607,29 +1705,13 @@ async function unstashSingleChangelist(
 	}
 
 	if (!force) {
-		// Branch validation: warn if current branch differs from source branch
-		let currentBranch: string;
+		// Branch checks, as git-cl makes them (its --force is "Unstash Anyway" here)
+		let currentBranch: string | null;
 		try {
-			currentBranch = await getCurrentBranch(gitRoot) ?? 'HEAD';
+			currentBranch = await getCurrentBranch(gitRoot);
 		} catch {
-			currentBranch = 'HEAD';
+			currentBranch = null;
 		}
-
-		// Older extension versions wrote "HEAD" for a detached HEAD; git-cl writes null
-		const sourceBranch = typeof metadata.source_branch === 'string' ? metadata.source_branch : null;
-		if (sourceBranch !== null && sourceBranch !== 'HEAD' && currentBranch !== sourceBranch) {
-			const answer = await vscode.window.showWarningMessage(
-				`Changelist "${name}" was stashed from branch "${metadata.source_branch}", but you are on "${currentBranch}". Unstash anyway?`,
-				{ modal: true },
-				'Unstash Anyway',
-				'Cancel'
-			);
-			if (answer !== 'Unstash Anyway') {
-				return 'failed';
-			}
-		}
-
-		// Conflict detection: check if stashed files conflict with current working tree
 		let gitStatusMap: Map<string, string>;
 		try {
 			gitStatusMap = await getGitStatus(gitRoot);
@@ -1637,6 +1719,26 @@ async function unstashSingleChangelist(
 			vscode.window.showErrorMessage('git-cl: Failed to read git status.');
 			return 'failed';
 		}
+
+		// Older extension versions wrote "HEAD" for a detached HEAD; git-cl writes null
+		const sourceBranch = typeof metadata.source_branch === 'string' && metadata.source_branch !== 'HEAD' ? metadata.source_branch : null;
+		let branchWarning: string | undefined;
+		if (currentBranch === null) {
+			branchWarning = `You are not on a branch (detached HEAD, or a rebase in progress). Create or check out a branch first, or unstash "${name}" here anyway?`;
+		} else if (sourceBranch === null || currentBranch !== sourceBranch) {
+			const origin = sourceBranch ? `Changelist "${name}" was stashed from branch "${sourceBranch}", but you are on "${currentBranch}"` : `You are on "${currentBranch}"`;
+			branchWarning = gitStatusMap.size > 0
+				? `${origin}, which has uncommitted changes: unstashing here would mix both pieces of work. Commit or stash them first, or unstash anyway?`
+				: sourceBranch ? `${origin}. Unstash anyway?` : undefined;
+		}
+		if (branchWarning) {
+			const answer = await vscode.window.showWarningMessage(branchWarning, { modal: true }, 'Unstash Anyway', 'Cancel');
+			if (answer !== 'Unstash Anyway') {
+				return 'failed';
+			}
+		}
+
+		// Conflict detection: check if stashed files conflict with current working tree
 
 		const conflicts: string[] = [];
 		for (const filePath of metadata.files) {
@@ -1667,6 +1769,13 @@ async function unstashSingleChangelist(
 	// Load cl.json now, so a damaged file stops before the stash is applied
 	const store = scmProvider.getChangelistStore();
 	store.load();
+	// As git-cl: the stashed files would be merged into another changelist of the same name
+	if (store.getFiles(name).length > 0) {
+		vscode.window.showErrorMessage(
+			`git-cl: Cannot unstash "${name}": an active changelist with that name exists. Rename or delete it first.`
+		);
+		return 'failed';
+	}
 
 	// Find the stash: by its commit hash, else by its message
 	const found = await findStashEntryUnambiguous(metadata, name, gitRoot);
@@ -1749,7 +1858,11 @@ async function unstashSingleChangelist(
 			throw new Error('its stash record was replaced meanwhile');
 		}
 		stashStore.removeStash(name);
-		store.addFiles(name, [...metadata.files], stashStore, { validateName: false });
+		// git-cl refuses to unstash into an active changelist of the same name
+		if (store.getFiles(name).length > 0) {
+			throw new Error(`an active changelist "${name}" was created meanwhile`);
+		}
+		store.addFiles(name, [...metadata.files], stashStore, { validateName: false, checkPaths: false });
 	} catch (e: unknown) {
 		const msg = e instanceof Error ? e.message : String(e);
 		vscode.window.showErrorMessage(
@@ -1789,6 +1902,21 @@ async function unstashSingleChangelist(
 	}
 
 	return conflicted ? 'conflict' : 'ok';
+}
+
+/**
+ * Refuse an operation while files have unresolved merge conflicts, as git-cl
+ * does for stage, unstage, commit, stash and revert. Returns true if refused.
+ */
+function refuseOnMergeConflict(status: ReadonlyMap<string, string>, operation: string): boolean {
+	const conflicts = findMergeConflicts(status);
+	if (conflicts.length === 0) {
+		return false;
+	}
+	vscode.window.showErrorMessage(
+		`git-cl: Cannot ${operation} while merge conflicts are unresolved: ${conflicts.slice(0, 5).join(', ')}${conflicts.length > 5 ? ', ...' : ''}. Resolve them and mark them resolved with git add, or abort the merge.`
+	);
+	return true;
 }
 
 /**

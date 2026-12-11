@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { ChangelistStore, findStaleEntries, validateChangelistName, sanitizeFilePath } from './changelistStore';
+import { ChangelistStore, checkNewPath, findStaleEntries, validateChangelistName, sanitizeFilePath } from './changelistStore';
 import { MetadataLoadError } from './metadataFile';
 
 // ── validateChangelistName ──────────────────────────────────────────────────
@@ -128,9 +128,18 @@ describe('sanitizeFilePath', () => {
 		expect(() => sanitizeFilePath('foo/../../outside', gitRoot)).toThrow('traversal');
 	});
 
-	it('rejects unsafe characters (null bytes, control chars)', () => {
+	it('rejects a NUL, but accepts other characters git-cl may have stored', () => {
 		expect(() => sanitizeFilePath('file\x00name', gitRoot)).toThrow('Unsafe characters');
-		expect(() => sanitizeFilePath('file\x01name', gitRoot)).toThrow('Unsafe characters');
+		expect(sanitizeFilePath('file\x01name\ttab', gitRoot)).toBe('file\x01name\ttab');
+	});
+
+	it('checkNewPath refuses exactly the characters git-cl refuses', () => {
+		for (const bad of ['a;b', 'a|b', 'a&b', 'a`b', 'a$b', 'a\nb', 'a\rb']) {
+			expect(() => checkNewPath(bad)).toThrow('Unsafe characters');
+		}
+		for (const ok of ['a\tb', 'clear\x1b[2J', 'say "hi".txt', '[ab].txt', ':note.txt', 'back\\slash']) {
+			expect(() => checkNewPath(ok)).not.toThrow();
+		}
 	});
 
 	it('normalizes path separators to forward slashes', () => {
@@ -231,7 +240,7 @@ describe('ChangelistStore', () => {
 	describe('findStaleEntries with unusual names', () => {
 		it('reports stale entries of a changelist named __proto__', () => {
 			const lists = JSON.parse('{"__proto__": ["clean.ts"]}');
-			expect(Object.entries(findStaleEntries(lists, new Map()))).toEqual([['__proto__', ['clean.ts']]]);
+			expect(Object.entries(findStaleEntries(lists, new Map(), () => false))).toEqual([['__proto__', ['clean.ts']]]);
 		});
 	});
 
@@ -360,6 +369,22 @@ describe('ChangelistStore', () => {
 			};
 			store.addFiles('feat', ['src/a.ts'], stashStore);
 			expect(store.getFiles('feat')).toEqual(['src/a.ts']);
+		});
+
+		it('refuses to add to the name of a stashed changelist, as git-cl does', () => {
+			const stashStore = { getStashedFiles: () => new Set<string>(), getNames: () => ['parked'] };
+			expect(() => store.addFiles('parked', ['src/a.ts'], stashStore)).toThrow('is stashed');
+		});
+
+		it('refuses new paths git-cl refuses, but keeps handling stored ones', () => {
+			expect(() => store.addFiles('feat', ['a$b.txt'])).toThrow('Unsafe characters');
+			// Restored by unstash from a record (checkPaths: false), then moved and removed
+			store.addFiles('feat', ['a$b.txt', 'tab\there.txt'], undefined, { checkPaths: false });
+			store.addFiles('other', ['a$b.txt']);
+			expect(store.getFiles('other')).toEqual(['a$b.txt']);
+			store.removeFiles('other', ['a$b.txt']);
+			store.removeFiles('feat', ['tab\there.txt']);
+			expect(store.getFiles('feat')).toEqual([]);
 		});
 	});
 
@@ -509,12 +534,15 @@ describe('ChangelistStore', () => {
 // ── findStaleEntries / prune ────────────────────────────────────────────────
 
 describe('findStaleEntries', () => {
+	// Untracked files are listed one by one (git status --untracked-files=all)
 	const status = new Map([
 		['modified.ts', ' M'],
 		['deleted.ts', ' D'],
-		['newdir/', '??'],
+		['newdir/file.ts', '??'],
 		['src/lib/changed.ts', 'M '],
+		['gone/a.py', ' D'],
 	]);
+	const dirs = new Set(['src/lib', 'src/lib/', 'src/other', 'newdir', 'linkdir']);
 
 	it('flags only entries Git reports nothing for', () => {
 		const stale = findStaleEntries({
@@ -522,8 +550,19 @@ describe('findStaleEntries', () => {
 			b: ['newdir/file.ts', 'src/lib', 'src/lib/', 'src/other'],
 			c: ['clean2.ts'],
 			empty: [],
-		}, status);
+		}, status, e => dirs.has(e));
 		expect(stale).toEqual({ a: ['clean.ts'], b: ['src/other'], c: ['clean2.ts'] });
+	});
+
+	it('flags missing entries inside an untracked directory', () => {
+		const stale = findStaleEntries({ a: ['newdir/file.ts', 'newdir/missing.txt', 'newdir/ignored.log'] }, status, e => dirs.has(e));
+		expect(stale).toEqual({ a: ['newdir/missing.txt', 'newdir/ignored.log'] });
+	});
+
+	it('keeps a directory entry only while it is a real directory, as git-cl does', () => {
+		// gone/ was deleted (its file shows as deleted); newdir is a real directory
+		const stale = findStaleEntries({ a: ['gone', 'newdir'] }, status, e => dirs.has(e));
+		expect(stale).toEqual({ a: ['gone'] });
 	});
 });
 

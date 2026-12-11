@@ -101,6 +101,17 @@ describe('StashStore', () => {
 			expect(store.getAll()).toEqual({});
 		});
 
+		it('treats a file of only whitespace as no stashes, by Python\'s rules as git-cl does', () => {
+			for (const blank of ['\x0b\x0c', '\x1c \u0085', '\u00a0\u2003\u3000\n']) {
+				fs.writeFileSync(path.join(gitDir, 'cl-stashes.json'), blank);
+				store.load();
+				expect(store.getAll()).toEqual({});
+			}
+			// A byte order mark is not whitespace to Python either
+			fs.writeFileSync(path.join(gitDir, 'cl-stashes.json'), '\ufeff');
+			expect(() => store.load()).toThrow();
+		});
+
 		// Like git-cl 1.6.4+: a damaged file stops instead of being read as empty and overwritten
 		it.each([
 			['malformed JSON', '{broken', /not valid JSON/],

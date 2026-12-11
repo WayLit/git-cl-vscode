@@ -106,7 +106,7 @@ describe('getGitStatus', () => {
 		mockExecSuccess(' M src/modified.ts\0?? newfile.ts\0A  src/added.ts\0D  deleted.ts\0');
 		const status = await getGitStatus('/project');
 		expect(mockedExecFile).toHaveBeenCalledWith(
-			'git', ['status', '--porcelain', '-z'], expect.objectContaining({ cwd: '/project' }), expect.any(Function)
+			'git', ['status', '--porcelain', '-z', '--untracked-files=all'], expect.objectContaining({ cwd: '/project' }), expect.any(Function)
 		);
 		expect(status.get('src/modified.ts')).toBe(' M');
 		expect(status.get('newfile.ts')).toBe('??');

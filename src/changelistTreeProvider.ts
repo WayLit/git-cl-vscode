@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
 import { execFile } from 'child_process';
-import { ChangelistStore, findStaleEntries } from './changelistStore';
+import { ChangelistStore, findStaleEntries, realDirChecker } from './changelistStore';
 import { StashStore, StashMetadata, describeStashOrigin } from './stashStore';
 import { MetadataLoadError } from './metadataFile';
 import { findOrphanedStashes, getGitStatus, GitStatusMap, isRenameSource } from './gitUtils';
@@ -196,7 +196,7 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 		this.cachedStashData = this.stashStore.getAll();
 		this.cachedGitStatus = gitStatus;
 		// Without a git status every entry would look stale, so don't offer to prune
-		const hasStale = (gitStatusOk && Object.keys(findStaleEntries(this.cachedChangelists, gitStatus)).length > 0)
+		const hasStale = (gitStatusOk && Object.keys(findStaleEntries(this.cachedChangelists, gitStatus, realDirChecker(this.gitRoot))).length > 0)
 			|| (await findOrphanedStashes(this.cachedStashData, this.gitRoot)).length > 0;
 		if (seq !== this.refreshSeq) {
 			return;
@@ -496,6 +496,9 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 		}
 
 		try {
+			// Reloaded: the cached copy may predate a change by git-cl
+			this.changelistStore.load();
+			this.stashStore.load();
 			this.changelistStore.addFiles(targetChangelist, filePaths, this.stashStore);
 			this.changelistStore.save();
 		} catch (e: unknown) {

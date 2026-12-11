@@ -18,6 +18,9 @@ import {
 	findStashEntry,
 	gitCommit,
 	gitStashPush,
+	findMergeConflicts,
+	getPathsInHead,
+	isValidBranchName,
 } from './gitUtils';
 
 let repo: string;
@@ -72,6 +75,41 @@ describe('getGitStatus against git', () => {
 		const status = await getGitStatus(repo);
 		expect(status.get('renamed.txt')).toBe('R ');
 		expect(status.get('a.txt')).toBe('D ');
+	});
+});
+
+describe('status details git-cl relies on', () => {
+	it('lists untracked files inside a new directory one by one', async () => {
+		write('newdir/sub/n.txt', 'x');
+		const status = await getGitStatus(repo);
+		expect(status.get('newdir/sub/n.txt')).toBe('??');
+		expect(status.has('newdir/')).toBe(false);
+	});
+
+	it('finds unresolved merge conflicts', async () => {
+		git('checkout', '-q', '-b', 'other');
+		write('a.txt', 'theirs\n');
+		git('commit', '-q', '-am', 'theirs');
+		git('checkout', '-q', 'main');
+		write('a.txt', 'ours\n');
+		git('commit', '-q', '-am', 'ours');
+		expect(() => git('merge', '-q', 'other')).toThrow();
+		expect(findMergeConflicts(await getGitStatus(repo))).toEqual(['a.txt']);
+		git('merge', '--abort');
+		expect(findMergeConflicts(await getGitStatus(repo))).toEqual([]);
+	});
+
+	it('tells which paths are in HEAD', async () => {
+		write('new.txt', 'x');
+		git('add', 'new.txt');
+		write('untracked.txt', 'x');
+		expect([...await getPathsInHead(['a.txt', 'new.txt', 'untracked.txt', '[ab].txt'], repo)]).toEqual(['a.txt']);
+	});
+
+	it('checks branch names with Git\'s rules', async () => {
+		expect(await isValidBranchName('feature/x', repo)).toBe(true);
+		expect(await isValidBranchName('bad..name', repo)).toBe(false);
+		expect(await isValidBranchName('-x', repo)).toBe(false);
 	});
 });
 
@@ -346,6 +384,31 @@ describe('applyStashedChangelist', () => {
 		expect(result).toMatchObject({ outcome: 'applied', otherFiles: ['b.txt'], stashKept: true });
 		expect(read('a.txt')).toBe('mine\n');
 		expect(read('b.txt')).toBe('b\n');
+		expect(git('stash', 'list')).toContain('git-cl-stash:one:');
+	});
+
+	it('drops the stash when the only other path in it is a file still staged for another changelist', async () => {
+		// git stash of some paths records the whole index, but leaves b.txt staged
+		write('b.txt', 'staged elsewhere\n');
+		git('add', 'b.txt');
+		write('a.txt', 'mine\n');
+		const { commit } = await stash('one', ['a.txt']);
+		expect(git('diff', '--cached', '--name-only')).toBe('b.txt\n');
+		const result = await applyStashedChangelist(commit, ['a.txt'], [], repo);
+		expect(result).toMatchObject({ outcome: 'applied', otherFiles: [], stashKept: false });
+		expect(read('a.txt')).toBe('mine\n');
+		expect(git('stash', 'list')).toBe('');
+	});
+
+	it('keeps the stash when another file it recorded as staged is no longer staged so', async () => {
+		write('b.txt', 'staged elsewhere\n');
+		git('add', 'b.txt');
+		write('a.txt', 'mine\n');
+		const { commit } = await stash('one', ['a.txt']);
+		git('reset', '-q', '--', 'b.txt');
+		git('checkout', '--', 'b.txt');
+		const result = await applyStashedChangelist(commit, ['a.txt'], [], repo);
+		expect(result).toMatchObject({ outcome: 'applied', otherFiles: ['b.txt'], stashKept: true });
 		expect(git('stash', 'list')).toContain('git-cl-stash:one:');
 	});
 

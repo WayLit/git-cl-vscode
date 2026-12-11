@@ -1,3 +1,4 @@
+import * as fs from 'fs';
 import * as path from 'path';
 import { dictionary, isPlainObject, isStringList, readMetadataFile, writeMetadataFile } from './metadataFile';
 
@@ -63,9 +64,11 @@ export function sanitizeFilePath(filePath: string, gitRoot: string): string {
 		throw new Error(`Path traversal is not allowed: ${filePath}`);
 	}
 
-	// Reject unsafe characters (null bytes, control chars)
-	if (/[\x00-\x1f]/.test(filePath)) {
-		throw new Error(`Unsafe characters in path: ${filePath}`);
+	// No path holds a NUL. Other characters are accepted here, so that an
+	// entry git-cl stored (it allows tabs and other control characters) can
+	// be found and removed; new entries are checked by checkNewPath
+	if (filePath.includes('\0')) {
+		throw new Error(`Unsafe characters in path: ${JSON.stringify(filePath)}`);
 	}
 
 	// Ensure resolved path stays within git root
@@ -78,6 +81,19 @@ export function sanitizeFilePath(filePath: string, gitRoot: string): string {
 
 	// Return forward-slash normalized relative path (git convention)
 	return normalized.split(path.sep).join('/');
+}
+
+/**
+ * Characters git-cl refuses in a path it adds (clutil_sanitize_path), so that
+ * both tools accept the same new entries.
+ */
+const UNSAFE_PATH_CHARS = /[;|&`$\n\r\0]/;
+
+/** Throw if git-cl would refuse to add this (sanitized) path. */
+export function checkNewPath(filePath: string): void {
+	if (UNSAFE_PATH_CHARS.test(filePath)) {
+		throw new Error(`Unsafe characters in path (git-cl does not accept ; | & \` $ or line breaks): ${JSON.stringify(filePath)}`);
+	}
 }
 
 /** Check changelist data the way git-cl does. Returns the first problem, or null. */
@@ -167,8 +183,8 @@ export class ChangelistStore {
 	addFiles(
 		name: string,
 		files: string[],
-		stashStore?: { getStashedFiles(): Set<string> },
-		{ validateName = true }: { validateName?: boolean } = {},
+		stashStore?: { getStashedFiles(): Set<string>; getNames?(): string[] },
+		{ validateName = true, checkPaths = true }: { validateName?: boolean; checkPaths?: boolean } = {},
 	): void {
 		// Unstash restores a name the metadata already holds, which may predate today's rules
 		const nameError = validateName ? validateChangelistName(name) : null;
@@ -177,9 +193,21 @@ export class ChangelistStore {
 		}
 
 		const sanitized = files.map(f => sanitizeFilePath(f, this.gitRoot));
+		// Entries already in a changelist are not new; unstash restores stored ones
+		const current = new Set(Object.values(this.data).flat());
+		for (const f of sanitized) {
+			if (checkPaths && !current.has(f)) {
+				checkNewPath(f);
+			}
+		}
 
 		// Check stash conflicts
 		if (stashStore) {
+			// git-cl refuses to add to a stashed changelist: unstash would then
+			// have two changelists of that name to restore into one
+			if (stashStore.getNames?.().includes(name)) {
+				throw new Error(`Changelist "${name}" is stashed. Unstash it first, or choose another name.`);
+			}
 			const stashedFiles = stashStore.getStashedFiles();
 			const conflicts = sanitized.filter(f => stashedFiles.has(f));
 			if (conflicts.length > 0) {
@@ -318,21 +346,26 @@ export class ChangelistStore {
 /**
  * Find changelist entries that `git cl prune` would remove: entries Git reports
  * nothing for (unchanged, gitignored, or missing and unknown to Git).
- * A directory entry is kept while any file inside it has a status.
- * `status` comes from plain `git status --porcelain`, which collapses untracked
- * directories to "dir/", so entries inside such a directory count as having a status.
+ * A directory entry, from older versions, is kept while it is a real
+ * directory (not a symlink to one) with a file inside that has a status.
+ * `status` must list untracked files one by one (as getGitStatus does), so
+ * that a file inside an untracked directory has a status of its own.
  */
 export function findStaleEntries(
 	changelists: Readonly<ChangelistData>,
 	status: ReadonlyMap<string, string>,
+	isRealDir: (entry: string) => boolean,
 ): ChangelistData {
 	const statusPaths = [...status.keys()];
 	const isStale = (entry: string): boolean => {
 		if (status.has(entry)) {
 			return false;
 		}
+		if (!isRealDir(entry)) {
+			return true;
+		}
 		const prefix = entry.replace(/\/+$/, '') + '/';
-		return !statusPaths.some(p => p.startsWith(prefix) || (p.endsWith('/') && entry.startsWith(p)));
+		return !statusPaths.some(p => p.startsWith(prefix));
 	};
 
 	const stale: ChangelistData = dictionary();
@@ -343,4 +376,15 @@ export function findStaleEntries(
 		}
 	}
 	return stale;
+}
+
+/** For findStaleEntries: whether an entry is a directory in the work tree, not a symlink to one. */
+export function realDirChecker(gitRoot: string): (entry: string) => boolean {
+	return (entry: string) => {
+		try {
+			return fs.lstatSync(path.join(gitRoot, entry)).isDirectory();
+		} catch {
+			return false;
+		}
+	};
 }

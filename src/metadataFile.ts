@@ -46,8 +46,8 @@ export function readMetadataFile(filePath: string, check: (data: unknown) => str
 	} catch {
 		throw new MetadataLoadError(filePath, 'not valid UTF-8');
 	}
-	// Only JSON whitespace: String.prototype.trim would also remove a BOM
-	if (/^[ \t\n\r]*$/.test(raw)) {
+	// Python's whitespace (git-cl checks content.strip()), not JavaScript's: no BOM
+	if (/^[\t\n\x0b\x0c\r\x1c-\x1f \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$/.test(raw)) {
 		return {};
 	}
 	let data: unknown;

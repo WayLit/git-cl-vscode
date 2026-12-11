@@ -191,11 +191,49 @@ export function isRenameSource(status: ReadonlyMap<string, string>, filePath: st
 }
 
 /**
- * Runs `git status --porcelain -z` and returns a parsed map of
- * relative file path → 2-character status code (e.g., " M", "??", "A ").
+ * Runs `git status --porcelain -z --untracked-files=all` and returns a parsed
+ * map of relative file path → 2-character status code (e.g., " M", "??", "A ").
+ * Untracked files are listed one by one, as git-cl lists them, rather than
+ * as their untracked directory ("dir/"), so a changelist entry inside a new
+ * directory has a status of its own.
  */
 export async function getGitStatus(gitRoot: string): Promise<GitStatusMap> {
-	return parseGitStatus(await execGit(['status', '--porcelain', '-z'], gitRoot));
+	return parseGitStatus(await execGit(['status', '--porcelain', '-z', '--untracked-files=all'], gitRoot));
+}
+
+/** Unmerged status codes, as git-status(1) lists them. */
+const UNMERGED_CODES = new Set(['UU', 'AA', 'DD', 'AU', 'UA', 'DU', 'UD']);
+
+/**
+ * Paths with unresolved merge conflicts, sorted. git-cl refuses to stage,
+ * unstage, commit, stash or revert while there are any, in any changelist:
+ * `git add` would mark a file with conflict markers as resolved.
+ */
+export function findMergeConflicts(status: ReadonlyMap<string, string>): string[] {
+	return [...status].filter(([, code]) => UNMERGED_CODES.has(code)).map(([p]) => p).sort();
+}
+
+/** Which of the given paths are files in HEAD. Empty before the first commit. */
+export async function getPathsInHead(files: readonly string[], gitRoot: string): Promise<Set<string>> {
+	if (files.length === 0) {
+		return new Set();
+	}
+	try {
+		const output = await execGit(['ls-tree', '-r', '-z', '--name-only', 'HEAD', '--', ...literalPathspecs(files)], gitRoot);
+		return new Set(output.split('\0').filter(Boolean));
+	} catch {
+		return new Set();
+	}
+}
+
+/** Whether `name` is a valid branch name by Git's rules (git check-ref-format --branch). */
+export async function isValidBranchName(name: string, gitRoot: string): Promise<boolean> {
+	try {
+		await execGit(['check-ref-format', '--branch', name], gitRoot);
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 /**
@@ -618,17 +656,50 @@ export async function restoreIndexFromStash(
 	return notRestored;
 }
 
-/** Paths a stash changes outside the given files (and directories): in the work tree, the index or untracked. */
+/**
+ * Paths a stash changes outside the given files (and directories), in the
+ * work tree, the index or untracked, whose changes would be lost with it.
+ *
+ * A stash of some paths also records the rest of the index, which Git left
+ * in place: another changelist's staged file is then not only in the stash.
+ * Such a path is not counted while the index still holds what the stash does.
+ */
 async function stashPathsOutside(stashCommit: string, files: readonly string[], gitRoot: string): Promise<string[]> {
 	const names = async (args: string[]) => (await execGit(args, gitRoot)).split('\0').filter(Boolean);
+	const untracked = new Set(await revParse(`${stashCommit}^3`, gitRoot) !== undefined
+		? await names(['ls-tree', '-r', '-z', '--name-only', `${stashCommit}^3`]) : []);
 	const paths = new Set([
 		...await names(['diff', '--name-only', '-z', '--no-renames', '--ignore-submodules=none', `${stashCommit}^1`, stashCommit]),
 		...await names(['diff', '--name-only', '-z', '--no-renames', '--ignore-submodules=none', `${stashCommit}^1`, `${stashCommit}^2`]),
-		...(await revParse(`${stashCommit}^3`, gitRoot) !== undefined
-			? await names(['ls-tree', '-r', '-z', '--name-only', `${stashCommit}^3`]) : []),
+		...untracked,
 	]);
 	const inFiles = (p: string) => files.some(f => p === f || p.startsWith(f.endsWith('/') ? f : f + '/'));
-	return [...paths].filter(p => !inFiles(p));
+	const outside = [...paths].filter(p => !inFiles(p));
+	const tracked = outside.filter(p => !untracked.has(p));
+	if (tracked.length === 0) {
+		return outside;
+	}
+	const spec = ['--', ...literalPathspecs(tracked)];
+	// "<mode> <hash>" per path; a deleted path has no entry
+	const entries = async (args: string[], fields: (parts: string[]) => string | undefined) => {
+		const map = new Map<string, string>();
+		for (const line of await names([...args, ...spec])) {
+			const tab = line.indexOf('\t');
+			const entry = fields(line.substring(0, tab).split(' '));
+			if (entry !== undefined) {
+				map.set(line.substring(tab + 1), entry);
+			}
+		}
+		return map;
+	};
+	// ls-tree: "<mode> <type> <hash>\t<path>"; ls-files -s: "<mode> <hash> <stage>\t<path>"
+	const fromTree = ([mode, , hash]: string[]) => `${mode} ${hash}`;
+	const workTree = await entries(['ls-tree', '-r', '-z', stashCommit], fromTree);
+	const staged = await entries(['ls-tree', '-r', '-z', `${stashCommit}^2`], fromTree);
+	const index = await entries(['ls-files', '-s', '-z'], ([mode, hash, stage]) => stage === '0' ? `${mode} ${hash}` : undefined);
+	return outside.filter(p => untracked.has(p)
+		|| workTree.get(p) !== staged.get(p)
+		|| staged.get(p) !== index.get(p));
 }
 
 /** Whether a stash changes any of the given paths: in the work tree, the index or as untracked files. */
