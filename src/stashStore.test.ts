@@ -110,6 +110,7 @@ describe('StashStore', () => {
 			['a record without stash_ref', JSON.stringify({ x: { files: [] } }), /'x' has no valid 'stash_ref'/],
 			['a record without files', JSON.stringify({ x: { stash_ref: 'stash@{0}' } }), /'x' has no valid 'files'/],
 			['a non-string stash_commit', JSON.stringify({ x: { stash_ref: 's', files: [], stash_commit: 1 } }), /invalid 'stash_commit'/],
+			['file_categories set to null', JSON.stringify({ x: { stash_ref: 's', files: [], file_categories: null } }), /invalid 'file_categories'/],
 			['a category that is not a list', JSON.stringify({ x: { stash_ref: 's', files: [], file_categories: { untracked: 'a' } } }), /invalid 'file_categories'/],
 		])('refuses %s and never overwrites the file', (_label, content, problem) => {
 			const file = path.join(gitDir, 'cl-stashes.json');
@@ -119,6 +120,22 @@ describe('StashStore', () => {
 			store.setStash('new', makeMetadata());
 			expect(() => store.save()).toThrow(/Refusing to overwrite/);
 			expect(fs.readFileSync(file, 'utf-8')).toBe(content);
+		});
+	});
+
+	describe('strict UTF-8', () => {
+		it('refuses invalid UTF-8 instead of saving replacement characters back', () => {
+			const file = path.join(gitDir, 'cl-stashes.json');
+			const bytes = Buffer.concat([Buffer.from('{"x": {"stash_ref": "s", "files": ["a'), Buffer.from([0xff]), Buffer.from('.txt"]}}')]);
+			fs.writeFileSync(file, bytes);
+			expect(() => store.load()).toThrow(/not valid UTF-8/);
+			expect(fs.readFileSync(file).equals(bytes)).toBe(true);
+		});
+
+		it('reads valid non-ASCII paths', () => {
+			fs.writeFileSync(path.join(gitDir, 'cl-stashes.json'), JSON.stringify({ x: { stash_ref: 's', files: ['ü.txt'] } }));
+			store.load();
+			expect(store.getStash('x')?.files).toEqual(['ü.txt']);
 		});
 	});
 

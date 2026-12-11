@@ -52,7 +52,7 @@ export function checkStashData(data: unknown): string | null {
 		if (record.stash_commit !== undefined && typeof record.stash_commit !== 'string') {
 			return `the record for '${name}' has an invalid 'stash_commit'`;
 		}
-		const categories = record.file_categories ?? {};
+		const categories = record.file_categories === undefined ? {} : record.file_categories;
 		if (!isPlainObject(categories) || !Object.values(categories).every(isStringList)) {
 			return `the record for '${name}' has invalid 'file_categories'`;
 		}

@@ -119,6 +119,8 @@ export async function getGitDir(cwd: string): Promise<string> {
  */
 export function parseGitStatus(output: string): GitStatusMap {
 	const result: GitStatusMap = new Map();
+	const renameSources = new Set<string>();
+	renameSourcesByStatus.set(result, renameSources);
 	const fields = output.split('\0');
 	let i = 0;
 	while (i < fields.length) {
@@ -133,11 +135,24 @@ export function parseGitStatus(output: string): GitStatusMap {
 			const origPath = fields[i++];
 			if (status.startsWith('R') && origPath && !result.has(origPath)) {
 				result.set(origPath, 'D ');
+				renameSources.add(origPath);
 			}
 		}
 		result.set(filePath, status);
+		renameSources.delete(filePath); // has a status of its own
 	}
 	return result;
+}
+
+const renameSourcesByStatus = new WeakMap<ReadonlyMap<string, string>, Set<string>>();
+
+/**
+ * True if `filePath` is in the status only as the old path of a staged
+ * rename. It counts as changed for changelist entries, but it is not a
+ * change of its own: the rename is listed under its new path.
+ */
+export function isRenameSource(status: ReadonlyMap<string, string>, filePath: string): boolean {
+	return renameSourcesByStatus.get(status)?.has(filePath) ?? false;
 }
 
 /**
@@ -461,6 +476,14 @@ export async function restoreIndexFromStash(
 	return notRestored;
 }
 
+async function hasUnmergedEntries(gitRoot: string): Promise<boolean> {
+	try {
+		return (await execGit(['ls-files', '--unmerged', '-z'], gitRoot)).length > 0;
+	} catch {
+		return false;
+	}
+}
+
 /** Result of applying a stashed changelist */
 export type ApplyStashResult =
 	| {
@@ -522,8 +545,8 @@ export async function applyStashedChangelist(
 	try {
 		await execGit(['stash', 'apply', toApply], gitRoot);
 	} catch (e: unknown) {
-		const output = e instanceof GitError ? e.output : String(e);
-		if (output.includes('CONFLICT')) {
+		// Git refuses to apply onto unmerged entries, so any there now come from this apply
+		if (await hasUnmergedEntries(gitRoot)) {
 			return { outcome: 'conflict', unfiltered };
 		}
 		return { outcome: 'failed', message: e instanceof Error ? e.message : String(e) };

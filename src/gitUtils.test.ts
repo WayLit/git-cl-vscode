@@ -21,6 +21,8 @@ import {
 	gitCheckoutExistingBranch,
 	literalPathspecs,
 	stashEntryMatches,
+	isRenameSource,
+	parseGitStatus,
 	NO_PRUNE_ENV,
 } from './gitUtils';
 
@@ -130,6 +132,16 @@ describe('getGitStatus', () => {
 		expect(status.get('new.ts')).toBe('R ');
 		expect(status.get('old.ts')).toBe('D ');
 		expect(status.get('other.ts')).toBe(' M');
+	});
+
+	it('marks the old path of a rename so it is not listed as a change of its own', () => {
+		const status = parseGitStatus('R  new.ts\0old.ts\0 M other.ts\0');
+		expect(isRenameSource(status, 'old.ts')).toBe(true);
+		expect(isRenameSource(status, 'new.ts')).toBe(false);
+		expect(isRenameSource(status, 'other.ts')).toBe(false);
+		expect(isRenameSource(new Map([['old.ts', 'D ']]), 'old.ts')).toBe(false);
+		// An old path that is also listed on its own is a real change
+		expect(isRenameSource(parseGitStatus('RM new.ts\0old.ts\0?? old.ts\0'), 'old.ts')).toBe(false);
 	});
 
 	it('does not record the source of a copy, and keeps a real status of the old path', async () => {

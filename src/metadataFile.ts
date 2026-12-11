@@ -28,14 +28,22 @@ export class MetadataLoadError extends Error {
  * @param check returns a description of the first problem, or null if the data is usable
  */
 export function readMetadataFile(filePath: string, check: (data: unknown) => string | null): Record<string, unknown> {
-	let raw: string;
+	let bytes: Buffer;
 	try {
-		raw = fs.readFileSync(filePath, 'utf-8');
+		bytes = fs.readFileSync(filePath);
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
 			return {};
 		}
 		throw new MetadataLoadError(filePath, err instanceof Error ? err.message : String(err));
+	}
+	let raw: string;
+	try {
+		// Strict, like git-cl: lenient decoding would turn invalid bytes into
+		// U+FFFD, and the next save would write the changed paths back
+		raw = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+	} catch {
+		throw new MetadataLoadError(filePath, 'not valid UTF-8');
 	}
 	if (raw.trim().length === 0) {
 		return {};

@@ -1,10 +1,46 @@
 import * as vscode from 'vscode';
+import * as fs from 'fs';
 import * as path from 'path';
-import { getGitRoot, getGitDir, getGitCommonDir, getGitStatus, gitAdd, gitReset, gitCommit, gitCheckout, gitStashPush, getCurrentBranch, gitCheckoutBranch, gitBranchExists, gitCheckoutExistingBranch, findStashEntry, findOrphanedStashes, applyStashedChangelist } from './gitUtils';
+import { getGitRoot, getGitDir, getGitCommonDir, getGitStatus, gitAdd, gitReset, gitCommit, gitCheckout, gitStashPush, getCurrentBranch, gitCheckoutBranch, gitBranchExists, gitCheckoutExistingBranch, findStashEntry, findOrphanedStashes, applyStashedChangelist, isRenameSource } from './gitUtils';
 import { ChangelistTreeDataProvider, TreeNode, ViewMode } from './changelistTreeProvider';
 import { findStaleEntries, validateChangelistName } from './changelistStore';
 import { FileCategories, StashMetadata, describeStashOrigin } from './stashStore';
 import { MetadataLoadError } from './metadataFile';
+
+/**
+ * Earlier versions kept changelists in the directory shared by all worktrees;
+ * like git-cl they now live in each worktree's own git directory. In a linked
+ * worktree without files of its own, say once where the old ones are. They
+ * are not copied: they may belong to the main worktree.
+ */
+async function noticeLegacySharedMetadata(
+	context: vscode.ExtensionContext,
+	gitDir: string,
+	gitCommonDir: string,
+	outputChannel: vscode.OutputChannel,
+): Promise<void> {
+	if (path.resolve(gitDir) === path.resolve(gitCommonDir) || context.workspaceState.get('git-cl.legacyNoticeShown')) {
+		return;
+	}
+	const hasData = (file: string): boolean => {
+		try {
+			return fs.readFileSync(file, 'utf-8').replace(/[\s{}]/g, '').length > 0;
+		} catch {
+			return false;
+		}
+	};
+	const legacy = ['cl.json', 'cl-stashes.json'].filter(name =>
+		!fs.existsSync(path.join(gitDir, name)) && hasData(path.join(gitCommonDir, name)));
+	if (legacy.length === 0) {
+		return;
+	}
+	await context.workspaceState.update('git-cl.legacyNoticeShown', true);
+	const where = legacy.map(name => path.join(gitCommonDir, name)).join(' and ');
+	outputChannel.appendLine(`git-cl: Changelists are now kept per worktree, as git-cl does. Existing ones in ${where} belong to the main worktree.`);
+	vscode.window.showInformationMessage(
+		`git-cl: Changelists are now kept per worktree, as the git-cl command does. Changelists in ${where} are shown in the main worktree, not here; to move some here, copy them to the same file in ${gitDir}.`
+	);
+}
 
 /**
  * Register a command that stops with a clear message when cl.json or
@@ -58,6 +94,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		vscode.window.showErrorMessage(`git-cl: Failed to resolve git directories: ${msg}`);
 		return;
 	}
+
+	void noticeLegacySharedMetadata(context, gitDir, gitCommonDir, outputChannel);
 
 	// Initialize TreeView provider (changelists section in Source Control sidebar)
 	vscode.commands.executeCommand('setContext', 'git-cl:hasGitRoot', true);
@@ -129,12 +167,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			return;
 		}
 
+		// Records exactly as checked, so that one git-cl rewrote meanwhile is kept
+		const checked = new Map(orphaned.map(name => [name, JSON.stringify(stashStore.getStash(name))]));
 		try {
+			// Reload: git-cl may have changed either file during the Git calls above
+			store.load();
 			store.prune(stale);
 			store.save();
 			if (orphaned.length > 0) {
+				stashStore.load();
 				for (const name of orphaned) {
-					stashStore.removeStash(name);
+					if (JSON.stringify(stashStore.getStash(name)) === checked.get(name)) {
+						stashStore.removeStash(name);
+					}
 				}
 				stashStore.save();
 			}
@@ -887,7 +932,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			// Check for unassigned uncommitted changes
 			const unassigned: string[] = [];
 			for (const [filePath] of gitStatusMap) {
-				if (!assignedFiles.has(filePath) && !stashedFiles.has(filePath)) {
+				if (!assignedFiles.has(filePath) && !stashedFiles.has(filePath) && !isRenameSource(gitStatusMap, filePath)) {
 					unassigned.push(filePath);
 				}
 			}
@@ -1745,7 +1790,7 @@ async function showFormattedStatus(
 	const stashedFiles = stashStore.getStashedFiles();
 	const unassigned: [string, string][] = [];
 	for (const [filePath, status] of gitStatusMap) {
-		if (!assignedFiles.has(filePath) && !stashedFiles.has(filePath)) {
+		if (!assignedFiles.has(filePath) && !stashedFiles.has(filePath) && !isRenameSource(gitStatusMap, filePath)) {
 			unassigned.push([filePath, status]);
 		}
 	}

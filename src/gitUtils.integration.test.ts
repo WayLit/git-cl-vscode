@@ -260,14 +260,14 @@ describe('applyStashedChangelist', () => {
 		expect(read('a.txt')).toBe('user\n2\n3\n4\n5\n6\nstash\n');
 	});
 
-	it('fails without changing anything when the stash cannot be applied', async () => {
-		write('new.txt', 'new\n');
-		const { commit } = await stash('one', ['new.txt'], true);
-		write('new.txt', 'in the way\n');
+	it('fails without changing anything when the stash cannot be applied, even if a file is named CONFLICT', async () => {
+		write('CONFLICT.txt', 'new\n');
+		const { commit } = await stash('one', ['CONFLICT.txt'], true);
+		write('CONFLICT.txt', 'in the way\n');
 
-		const result = await applyStashedChangelist(commit, ['new.txt'], ['new.txt'], repo);
+		const result = await applyStashedChangelist(commit, ['CONFLICT.txt'], ['CONFLICT.txt'], repo);
 		expect(result.outcome).toBe('failed');
-		expect(read('new.txt')).toBe('in the way\n');
+		expect(read('CONFLICT.txt')).toBe('in the way\n');
 		expect(git('stash', 'list')).toContain('git-cl-stash:one:');
 	});
 });

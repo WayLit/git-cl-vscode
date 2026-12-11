@@ -5,7 +5,7 @@ import { execFile } from 'child_process';
 import { ChangelistStore, findStaleEntries } from './changelistStore';
 import { StashStore, StashMetadata, describeStashOrigin } from './stashStore';
 import { MetadataLoadError } from './metadataFile';
-import { findOrphanedStashes, getGitStatus, GitStatusMap } from './gitUtils';
+import { findOrphanedStashes, getGitStatus, GitStatusMap, isRenameSource } from './gitUtils';
 
 const HEAD_SCHEME = 'git-cl-head';
 
@@ -205,7 +205,7 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 		const stashedFiles = this.stashStore.getStashedFiles();
 		this.cachedUnassigned = [];
 		for (const [filePath] of gitStatus) {
-			if (!assignedFiles.has(filePath) && !stashedFiles.has(filePath)) {
+			if (!assignedFiles.has(filePath) && !stashedFiles.has(filePath) && !isRenameSource(gitStatus, filePath)) {
 				this.cachedUnassigned.push(filePath);
 			}
 		}
