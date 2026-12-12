@@ -48,9 +48,13 @@ export interface AddCheckContext {
 	stored?: ReadonlySet<string>;
 }
 
-/** Python's str.casefold, close enough for file names. */
+/**
+ * Python's str.casefold, as far as JavaScript has it: lower case, plus the
+ * two common letters whose folding differs from it. Not toUpperCase first:
+ * that would join the dotless i with I, which casefold keeps apart.
+ */
 function fold(s: string): string {
-	return s.toUpperCase().toLowerCase();
+	return s.toLowerCase().replace(/ß/g, 'ss').replace(/ς/g, 'σ');
 }
 
 /**

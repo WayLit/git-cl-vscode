@@ -106,6 +106,11 @@ describe('matchCase', () => {
 		expect(matchCase('readme.md', ['README.md'], repo)).toBe('README.md');
 	});
 
+	it('folds case like Python casefold for the letters that differ from upper-casing', () => {
+		expect(matchCase('I.txt', ['\u0131.txt'], repo)).toBe('I.txt'); // dotless i is not I
+		expect(matchCase('STRASSE.txt', ['stra\u00dfe.txt'], repo)).toBe('stra\u00dfe.txt');
+	});
+
 	it('leaves a path with several known spellings as given', () => {
 		expect(matchCase('readme.md', ['README.md', 'Readme.md'], repo)).toBe('readme.md');
 	});
