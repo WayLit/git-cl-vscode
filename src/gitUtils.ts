@@ -342,7 +342,8 @@ export async function gitCommit(files: string[], message: string, gitRoot: strin
 	}
 	const env = { ...process.env, [NO_PRUNE_ENV]: '1' };
 	try {
-		await execGit(['commit', '-m', message, '--', ...literalPathspecs(files)], gitRoot, { env });
+		// The message on stdin: as an argument, a long one would exceed Windows' command line limit
+		await execGit(['commit', '-F', '-', '--', ...literalPathspecs(files)], gitRoot, { env, input: message });
 	} catch (e: unknown) {
 		// Git refuses a commit of some paths while a merge or cherry-pick is in
 		// progress. Its commit must take the whole index: allowed only if the
@@ -382,7 +383,7 @@ export async function gitCommit(files: string[], message: string, gitRoot: strin
 					input: toAdd.map(f => f + '\0').join(''),
 				});
 			}
-			await execGit(['commit', '-m', message], gitRoot, { env });
+			await execGit(['commit', '-F', '-'], gitRoot, { env, input: message });
 		} catch (commitError: unknown) {
 			fs.copyFileSync(saved, indexFile);
 			throw commitError;

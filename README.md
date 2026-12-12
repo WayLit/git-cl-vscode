@@ -57,10 +57,17 @@ Each changelist group header has inline action buttons:
 
 Additional operations are available via right-click on the changelist header or the Command Palette:
 
-- **Diff Changelist** — Open diff tabs for every file in the changelist.
+- **Stage and Delete Changelist** / **Unstage and Delete Changelist** — Stage or unstage, then delete the changelist (`git cl stage --delete`, `git cl unstage --delete`).
+- **Commit and Keep Changelist** — Commit, but keep the changelist afterwards (`git cl commit --keep`).
+- **Commit Changelist with Message from File...** — Commit with the message read from a file you pick (`git cl commit -F`).
+- **Diff Changelist** — Open diff tabs for every file in the changelist, comparing HEAD with the working tree.
+- **Diff Staged Changes** — Compare HEAD with the index (`git cl diff --staged`).
+- **Diff Staged and Unstaged Changes** — Open the unstaged changes (index against working tree) and the staged ones (HEAD against index) in separate tabs (`git cl diff --both`).
 - **Checkout (Revert) Changelist** — Discard all changes, reverting files to HEAD.
 - **Stash Changelist** — Stash the changelist's changes and save metadata.
 - **Branch from Changelist** — Create a new branch with only this changelist's files.
+
+Stage, unstage, commit, diff and delete work on several changelists at once, as `git cl` does with several names: select them in the view (Ctrl/Cmd-click or Shift-click) and use any of these, or pick several in the Command Palette. Several changelists are committed as one commit.
 
 ### Stashed changelists
 
@@ -80,12 +87,18 @@ All commands are available via the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+
 | `git-cl: Add to Changelist` | Add files to a changelist |
 | `git-cl: Remove from Changelist` | Remove files from their changelist |
 | `git-cl: Rename or Merge Changelist...` | Rename a changelist, or merge it into an existing one (`git cl move`) |
-| `git-cl: Delete Changelist` | Delete a changelist |
+| `git-cl: Delete Changelist` | Delete one or more changelists |
 | `git-cl: Delete All Changelists` | Delete all changelists |
-| `git-cl: Stage Changelist` | Stage tracked files in a changelist |
-| `git-cl: Unstage Changelist` | Unstage files in a changelist |
-| `git-cl: Commit Changelist` | Commit a changelist with a message |
-| `git-cl: Diff Changelist` | Open diffs for all files in a changelist |
+| `git-cl: Stage Changelist` | Stage tracked files in one or more changelists |
+| `git-cl: Stage and Delete Changelist` | Stage, then delete the changelists |
+| `git-cl: Unstage Changelist` | Unstage files in one or more changelists |
+| `git-cl: Unstage and Delete Changelist` | Unstage, then delete the changelists |
+| `git-cl: Commit Changelist` | Commit one or more changelists with a message |
+| `git-cl: Commit and Keep Changelist` | Commit, and keep the changelists |
+| `git-cl: Commit Changelist with Message from File...` | Commit with the message read from a file |
+| `git-cl: Diff Changelist` | Open diffs (HEAD against working tree) for the files in one or more changelists |
+| `git-cl: Diff Staged Changes` | Open diffs of the staged changes (HEAD against index) |
+| `git-cl: Diff Staged and Unstaged Changes` | Open the unstaged and the staged changes in separate diffs |
 | `git-cl: Checkout (Revert) Changelist` | Revert files to HEAD |
 | `git-cl: Show Changelist Status` | Show formatted status in the output panel |
 | `git-cl: Stash Changelist` | Stash a single changelist |

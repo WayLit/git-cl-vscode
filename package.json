@@ -107,10 +107,20 @@
         "icon": "$(add)"
       },
       {
+        "command": "git-cl.stageAndDeleteChangelist",
+        "title": "Stage and Delete Changelist",
+        "category": "git-cl"
+      },
+      {
         "command": "git-cl.unstageChangelist",
         "title": "Unstage Changelist",
         "category": "git-cl",
         "icon": "$(remove)"
+      },
+      {
+        "command": "git-cl.unstageAndDeleteChangelist",
+        "title": "Unstage and Delete Changelist",
+        "category": "git-cl"
       },
       {
         "command": "git-cl.commitChangelist",
@@ -119,10 +129,30 @@
         "icon": "$(check)"
       },
       {
+        "command": "git-cl.commitAndKeepChangelist",
+        "title": "Commit and Keep Changelist",
+        "category": "git-cl"
+      },
+      {
+        "command": "git-cl.commitChangelistFromFile",
+        "title": "Commit Changelist with Message from File...",
+        "category": "git-cl"
+      },
+      {
         "command": "git-cl.diffChangelist",
         "title": "Diff Changelist",
         "category": "git-cl",
         "icon": "$(diff)"
+      },
+      {
+        "command": "git-cl.diffChangelistStaged",
+        "title": "Diff Staged Changes",
+        "category": "git-cl"
+      },
+      {
+        "command": "git-cl.diffChangelistBoth",
+        "title": "Diff Staged and Unstaged Changes",
+        "category": "git-cl"
       },
       {
         "command": "git-cl.checkoutChangelist",
@@ -208,29 +238,59 @@
           "group": "1_modification@1"
         },
         {
-          "command": "git-cl.unstageChangelist",
+          "command": "git-cl.stageAndDeleteChangelist",
           "when": "view == git-cl.changelists && viewItem == changelist",
           "group": "1_modification@2"
         },
         {
-          "command": "git-cl.commitChangelist",
+          "command": "git-cl.unstageChangelist",
           "when": "view == git-cl.changelists && viewItem == changelist",
           "group": "1_modification@3"
         },
         {
-          "command": "git-cl.moveChangelist",
+          "command": "git-cl.unstageAndDeleteChangelist",
           "when": "view == git-cl.changelists && viewItem == changelist",
           "group": "1_modification@4"
         },
         {
-          "command": "git-cl.deleteChangelist",
+          "command": "git-cl.commitChangelist",
           "when": "view == git-cl.changelists && viewItem == changelist",
           "group": "1_modification@5"
+        },
+        {
+          "command": "git-cl.commitAndKeepChangelist",
+          "when": "view == git-cl.changelists && viewItem == changelist",
+          "group": "1_modification@6"
+        },
+        {
+          "command": "git-cl.commitChangelistFromFile",
+          "when": "view == git-cl.changelists && viewItem == changelist",
+          "group": "1_modification@7"
+        },
+        {
+          "command": "git-cl.moveChangelist",
+          "when": "view == git-cl.changelists && viewItem == changelist",
+          "group": "1_modification@8"
+        },
+        {
+          "command": "git-cl.deleteChangelist",
+          "when": "view == git-cl.changelists && viewItem == changelist",
+          "group": "1_modification@9"
         },
         {
           "command": "git-cl.diffChangelist",
           "when": "view == git-cl.changelists && viewItem == changelist",
           "group": "2_diff@1"
+        },
+        {
+          "command": "git-cl.diffChangelistStaged",
+          "when": "view == git-cl.changelists && viewItem == changelist",
+          "group": "2_diff@2"
+        },
+        {
+          "command": "git-cl.diffChangelistBoth",
+          "when": "view == git-cl.changelists && viewItem == changelist",
+          "group": "2_diff@3"
         },
         {
           "command": "git-cl.checkoutChangelist",

@@ -275,7 +275,7 @@ describe('gitCommit', () => {
 		expect(mockedExecFile).toHaveBeenCalledTimes(1);
 		expect(mockedExecFile).toHaveBeenCalledWith(
 			'git',
-			['commit', '-m', 'fix bug', '--', ':(literal)a.ts'],
+			['commit', '-F', '-', '--', ':(literal)a.ts'],
 			expect.objectContaining({ cwd: '/project', env: expect.objectContaining({ [NO_PRUNE_ENV]: '1' }) }),
 			expect.any(Function)
 		);

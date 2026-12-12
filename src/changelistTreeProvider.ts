@@ -8,32 +8,75 @@ import { MetadataLoadError } from './metadataFile';
 import { describeRefusals, pathsToAdd, readRepoFacts } from './addPaths';
 import { findOrphanedStashes, getGitStatus, GitStatusMap, isRenameSource } from './gitUtils';
 
-const HEAD_SCHEME = 'git-cl-head';
+/** Files in HEAD: `git-cl-head:/<path>` */
+export const HEAD_SCHEME = 'git-cl-head';
+/** Files as staged: `git-cl-index:/<path>` */
+export const INDEX_SCHEME = 'git-cl-index';
+/** No content: the other side of a deletion. `git-cl-empty:/<path>` */
+export const EMPTY_SCHEME = 'git-cl-empty';
 
 /**
- * TextDocumentContentProvider that returns file content at HEAD.
- * Used for showing diff (HEAD vs working copy) when clicking files.
+ * A file's content at a revision: `HEAD` or the index. Empty if no file is
+ * there: a new file in HEAD, a staged deletion in the index, or a directory
+ * at that path. A submodule shows the commit it records, as `git diff` does.
+ * Any other failure (a file too large to read, say) is reported, rather than
+ * shown as an empty file.
  */
-class HeadContentProvider implements vscode.TextDocumentContentProvider {
-	constructor(private readonly gitRoot: string) {}
+class RevisionContentProvider implements vscode.TextDocumentContentProvider {
+	constructor(private readonly gitRoot: string, private readonly revision: 'HEAD' | 'index') {}
 
-	provideTextDocumentContent(uri: vscode.Uri): Promise<string> {
-		const relativePath = uri.path.startsWith('/') ? uri.path.slice(1) : uri.path;
-		return new Promise((resolve) => {
-			execFile(
-				'git',
-				['show', `HEAD:${relativePath}`],
-				{ cwd: this.gitRoot, maxBuffer: 10 * 1024 * 1024 },
-				(error, stdout) => {
-					if (error) {
-						// File doesn't exist at HEAD (new/untracked file)
-						resolve('');
-						return;
-					}
-					resolve(stdout);
+	private git(args: string[]): Promise<string> {
+		// As in gitUtils: these would change how the :(literal) pathspecs read
+		const env = { ...process.env };
+		delete env.GIT_ICASE_PATHSPECS;
+		delete env.GIT_LITERAL_PATHSPECS;
+		return new Promise((resolve, reject) => {
+			execFile('git', args, { cwd: this.gitRoot, env, maxBuffer: 512 * 1024 * 1024 }, (error, stdout, stderr) => {
+				if (error) {
+					reject(new Error(stderr.trim() || error.message));
+					return;
 				}
-			);
+				resolve(stdout);
+			});
 		});
+	}
+
+	/** The entry at the path, as [mode, object id], or undefined. */
+	private async entry(file: string): Promise<[string, string] | undefined> {
+		const pathspec = `:(literal)${file}`;
+		if (this.revision === 'HEAD') {
+			let listing: string;
+			try {
+				listing = await this.git(['ls-tree', '-z', 'HEAD', '--', pathspec]);
+			} catch {
+				return undefined; // no commit yet
+			}
+			// "<mode> <type> <id>\t<path>"; a directory is listed as itself
+			const match = listing.split('\0').map(line => /^(\d+) \S+ (\S+)\t(.*)$/s.exec(line)).find(m => m?.[3] === file);
+			return match ? [match[1], match[2]] : undefined;
+		}
+		// "<mode> <id> <stage>\t<path>"; a directory lists its files, which do not match
+		const listing = await this.git(['ls-files', '-z', '--stage', '--', pathspec]);
+		const match = listing.split('\0').map(line => /^(\d+) (\S+) 0\t(.*)$/s.exec(line)).find(m => m?.[3] === file);
+		return match ? [match[1], match[2]] : undefined;
+	}
+
+	async provideTextDocumentContent(uri: vscode.Uri): Promise<string> {
+		const relativePath = uri.path.startsWith('/') ? uri.path.slice(1) : uri.path;
+		try {
+			const entry = await this.entry(relativePath);
+			if (!entry || entry[0] === '040000') {
+				return '';
+			}
+			if (entry[0] === '160000') {
+				return `Subproject commit ${entry[1]}\n`;
+			}
+			return await this.git(['cat-file', 'blob', entry[1]]);
+		} catch (e: unknown) {
+			const msg = e instanceof Error ? e.message : String(e);
+			vscode.window.showErrorMessage(`git-cl: Could not read ${relativePath} from ${this.revision === 'HEAD' ? 'HEAD' : 'the index'}: ${msg}`);
+			throw e;
+		}
 	}
 }
 
@@ -103,11 +146,19 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 		this.changelistStore = new ChangelistStore(gitRoot, gitDir);
 		this.stashStore = new StashStore(gitRoot, gitDir);
 
-		// Register HEAD content provider for diffs
+		// Register HEAD and index content providers for diffs
 		this.disposables.push(
 			vscode.workspace.registerTextDocumentContentProvider(
 				HEAD_SCHEME,
-				new HeadContentProvider(gitRoot)
+				new RevisionContentProvider(gitRoot, 'HEAD')
+			),
+			vscode.workspace.registerTextDocumentContentProvider(
+				INDEX_SCHEME,
+				new RevisionContentProvider(gitRoot, 'index')
+			),
+			vscode.workspace.registerTextDocumentContentProvider(
+				EMPTY_SCHEME,
+				{ provideTextDocumentContent: () => '' }
 			)
 		);
 

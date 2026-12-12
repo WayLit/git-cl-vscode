@@ -2,7 +2,8 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import { getGitRoot, getGitDir, getGitCommonDir, getGitStatus, gitAdd, gitReset, gitCommit, gitCheckout, gitStashPush, getCurrentBranch, gitCheckoutBranch, gitBranchExists, gitCheckoutExistingBranch, findStashEntry, findStashEntryUnambiguous, findOrphanedStashes, applyStashedChangelist, dropStashCommit, isRenameSource, findSplitRenames, findMergeConflicts, getPathsInHead, isValidBranchName, getStagedPaths } from './gitUtils';
-import { ChangelistTreeDataProvider, TreeNode, ViewMode } from './changelistTreeProvider';
+import { ChangelistTreeDataProvider, EMPTY_SCHEME, HEAD_SCHEME, INDEX_SCHEME, TreeNode, ViewMode } from './changelistTreeProvider';
+import { changelistLabel, collectFiles, DiffMode, diffTabs, FileVersion, readCommitMessageFile, uniqueNames } from './changelistSelection';
 import { findStaleEntries, realDirChecker, sanitizeFilePath, validateChangelistName } from './changelistStore';
 import { FileCategories, StashMetadata, describeStashOrigin } from './stashStore';
 import { MetadataLoadError } from './metadataFile';
@@ -376,17 +377,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 	const deleteChangelistCmd = registerCommand(
 		'git-cl.deleteChangelist',
 		async (...args: unknown[]) => {
-			const changelistName = resolveChangelistName(args);
-
-			if (changelistName) {
-				// Invoked from context menu — we have the changelist name
-				await deleteChangelistWithConfirmation(scmProvider, changelistName);
-			} else {
-				// Command palette — prompt user to pick a changelist
-				const name = await pickChangelistForDeletion(scmProvider);
-				if (name) {
-					await deleteChangelistWithConfirmation(scmProvider, name);
-				}
+			const names = resolveChangelistNames(args) ?? await pickChangelistsForAction(scmProvider, 'delete');
+			if (names) {
+				await deleteChangelistsWithConfirmation(scmProvider, names);
 			}
 		}
 	);
@@ -438,289 +431,85 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 	const stageChangelistCmd = registerCommand(
 		'git-cl.stageChangelist',
 		async (...args: unknown[]) => {
-			const changelistName = resolveChangelistName(args);
-			const name = changelistName ?? await pickChangelistForAction(scmProvider, 'stage');
-			if (!name) {
-				return;
+			const names = resolveChangelistNames(args) ?? await pickChangelistsForAction(scmProvider, 'stage');
+			if (names) {
+				await stageChangelists(scmProvider, gitRoot, names, false);
 			}
+		}
+	);
 
-			const store = scmProvider.getChangelistStore();
-			store.load();
-			const files = store.getFiles(name);
-			if (files.length === 0) {
-				vscode.window.showInformationMessage(`git-cl: Changelist "${name}" is empty.`);
-				return;
+	const stageAndDeleteChangelistCmd = registerCommand(
+		'git-cl.stageAndDeleteChangelist',
+		async (...args: unknown[]) => {
+			const names = resolveChangelistNames(args) ?? await pickChangelistsForAction(scmProvider, 'stage and delete');
+			if (names) {
+				await stageChangelists(scmProvider, gitRoot, names, true);
 			}
-
-			// Filter to tracked files only (skip untracked "??" files)
-			// git add would mark a file with conflict markers as resolved
-			const gitStatusMap = await readStatusUnlessConflicted(gitRoot, 'stage');
-			if (!gitStatusMap) {
-				return;
-			}
-
-			// A staged deletion (the old path of a staged rename too) is staged
-			// already and no longer exists, so `git add` would reject it
-			const trackedFiles = files.filter(f => {
-				const status = gitStatusMap.get(f);
-				return status !== undefined && status !== '??' && status !== 'D ' && !isRenameSource(gitStatusMap, f);
-			});
-
-			if (trackedFiles.length === 0) {
-				vscode.window.showInformationMessage(
-					`git-cl: No tracked files to stage in changelist "${name}".`
-				);
-				return;
-			}
-
-			try {
-				await gitAdd(trackedFiles, gitRoot);
-			} catch (e: unknown) {
-				const msg = e instanceof Error ? e.message : String(e);
-				vscode.window.showErrorMessage(`git-cl: Failed to stage files: ${msg}`);
-				return;
-			}
-
-			await scmProvider.refresh();
 		}
 	);
 
 	const unstageChangelistCmd = registerCommand(
 		'git-cl.unstageChangelist',
 		async (...args: unknown[]) => {
-			const changelistName = resolveChangelistName(args);
-			const name = changelistName ?? await pickChangelistForAction(scmProvider, 'unstage');
-			if (!name) {
-				return;
+			const names = resolveChangelistNames(args) ?? await pickChangelistsForAction(scmProvider, 'unstage');
+			if (names) {
+				await unstageChangelists(scmProvider, gitRoot, names, false);
 			}
+		}
+	);
 
-			const store = scmProvider.getChangelistStore();
-			store.load();
-			const files = store.getFiles(name);
-			if (files.length === 0) {
-				vscode.window.showInformationMessage(`git-cl: Changelist "${name}" is empty.`);
-				return;
+	const unstageAndDeleteChangelistCmd = registerCommand(
+		'git-cl.unstageAndDeleteChangelist',
+		async (...args: unknown[]) => {
+			const names = resolveChangelistNames(args) ?? await pickChangelistsForAction(scmProvider, 'unstage and delete');
+			if (names) {
+				await unstageChangelists(scmProvider, gitRoot, names, true);
 			}
-
-			// Filter to files with staged changes only
-			// In git status --porcelain, first char is index status; non-space/non-? means staged
-			const gitStatusMap = await readStatusUnlessConflicted(gitRoot, 'unstage');
-			if (!gitStatusMap) {
-				return;
-			}
-
-			const stagedFiles = files.filter(f => {
-				const status = gitStatusMap.get(f);
-				if (!status) {
-					return false;
-				}
-				const indexStatus = status[0];
-				return indexStatus !== ' ' && indexStatus !== '?';
-			});
-
-			if (stagedFiles.length === 0) {
-				vscode.window.showInformationMessage(
-					`git-cl: No staged files to unstage in changelist "${name}".`
-				);
-				return;
-			}
-
-			try {
-				await gitReset(stagedFiles, gitRoot);
-			} catch (e: unknown) {
-				const msg = e instanceof Error ? e.message : String(e);
-				vscode.window.showErrorMessage(`git-cl: Failed to unstage files: ${msg}`);
-				return;
-			}
-
-			await scmProvider.refresh();
 		}
 	);
 
 	const commitChangelistCmd = registerCommand(
 		'git-cl.commitChangelist',
 		async (...args: unknown[]) => {
-			const changelistName = resolveChangelistName(args);
-			const name = changelistName ?? await pickChangelistForAction(scmProvider, 'commit');
-			if (!name) {
-				return;
+			const names = resolveChangelistNames(args) ?? await pickChangelistsForAction(scmProvider, 'commit');
+			if (names) {
+				await commitChangelists(scmProvider, gitRoot, names, { keep: false, messageFrom: 'input' });
 			}
-
-			const store = scmProvider.getChangelistStore();
-			store.load();
-			const files = store.getFiles(name);
-			if (files.length === 0) {
-				vscode.window.showInformationMessage(`git-cl: Changelist "${name}" is empty.`);
-				return;
-			}
-
-			// Filter to tracked files only (skip untracked "??" files)
-			// The commit would take conflict markers in, or finish the merge unresolved
-			const gitStatusMap = await readStatusUnlessConflicted(gitRoot, 'commit');
-			if (!gitStatusMap) {
-				return;
-			}
-
-			const trackedFiles = files.filter(f => {
-				const status = gitStatusMap.get(f);
-				return status !== undefined && status !== '??';
-			});
-
-			if (trackedFiles.length === 0) {
-				vscode.window.showInformationMessage(
-					`git-cl: No tracked files to commit in changelist "${name}".`
-				);
-				return;
-			}
-
-			// Only the changelist's paths are committed, so a staged rename with
-			// one side elsewhere would be committed as just an addition or deletion
-			const split = findSplitRenames(trackedFiles, gitStatusMap);
-			const oldPathsAdded: string[] = [];
-			if (split.length > 0) {
-				const shown = split.slice(0, 3).map(({ present, missing }) => `${present} ↔ ${missing}`).join(', ');
-				// An old path recreated in the work tree would be committed with
-				// its new contents rather than as the staged deletion
-				const recreated = split.some(({ missing, missingIsOld }) => missingIsOld && pathExists(gitRoot, missing));
-				const answer = await vscode.window.showWarningMessage(
-					`${split.length} staged rename(s) have only one side in changelist "${name}": ${shown}${split.length > 3 ? ', ...' : ''}. Committing only one side commits just the addition or the deletion.`,
-					{ modal: true },
-					...(recreated ? [] : ['Include Both Sides']),
-					'Commit Anyway'
-				);
-				if (answer === 'Include Both Sides') {
-					trackedFiles.push(...split.map(({ missing }) => missing));
-					oldPathsAdded.push(...split.filter(r => r.missingIsOld).map(r => r.missing));
-				} else if (answer !== 'Commit Anyway') {
-					return;
-				}
-			}
-
-			// Get commit message via input box
-			const input = await vscode.window.showInputBox({
-				prompt: `Commit message for changelist "${name}"`,
-				placeHolder: 'Enter commit message',
-				validateInput: value => {
-					if (!value || value.trim().length === 0) {
-						return 'Commit message cannot be empty';
-					}
-					return null;
-				},
-			});
-			if (!input) {
-				return;
-			}
-			const message = input.trim();
-
-			// Checked again: the old path may have been recreated while the prompt was open
-			const recreatedNow = trackedFiles.find(p => (oldPathsAdded.includes(p) || isRenameSource(gitStatusMap, p)) && pathExists(gitRoot, p));
-			if (recreatedNow !== undefined) {
-				vscode.window.showErrorMessage(
-					`git-cl: "${recreatedNow}" was recreated, so committing it would not commit the rename's deletion. Nothing was committed.`
-				);
-				return;
-			}
-
-			try {
-				await gitCommit(trackedFiles, message, gitRoot);
-			} catch (e: unknown) {
-				const msg = e instanceof Error ? e.message : String(e);
-				vscode.window.showErrorMessage(`git-cl: Commit failed: ${msg}`);
-				return;
-			}
-
-			// Delete the changelist after commit (default behavior). Reloaded:
-			// the file may have changed while the prompts were open
-			try {
-				store.load();
-				store.deleteChangelist(name);
-				store.save();
-			} catch (e: unknown) {
-				const saveMsg = e instanceof Error ? e.message : String(e);
-				vscode.window.showWarningMessage(`git-cl: Commit succeeded but failed to update changelist data: ${saveMsg}`);
-			}
-
-			await scmProvider.refresh();
-			vscode.window.showInformationMessage(
-				`git-cl: Committed ${trackedFiles.length} file(s) from "${name}".`
-			);
 		}
 	);
 
-	const diffChangelistCmd = registerCommand(
-		'git-cl.diffChangelist',
+	const commitAndKeepChangelistCmd = registerCommand(
+		'git-cl.commitAndKeepChangelist',
 		async (...args: unknown[]) => {
-			const changelistName = resolveChangelistName(args);
-			const name = changelistName ?? await pickChangelistForAction(scmProvider, 'diff');
-			if (!name) {
-				return;
-			}
-
-			const store = scmProvider.getChangelistStore();
-			store.load();
-			const files = store.getFiles(name);
-			if (files.length === 0) {
-				vscode.window.showInformationMessage(`git-cl: Changelist "${name}" is empty.`);
-				return;
-			}
-
-			// Get git status to determine how to diff each file
-			let gitStatusMap: Map<string, string>;
-			try {
-				gitStatusMap = await getGitStatus(gitRoot);
-			} catch {
-				vscode.window.showErrorMessage('git-cl: Failed to read git status.');
-				return;
-			}
-
-			// Open diff tabs for each file
-			let opened = 0;
-			for (const filePath of files) {
-				const status = gitStatusMap.get(filePath);
-				const fileUri = vscode.Uri.file(path.join(gitRoot, filePath));
-				const isUntracked = status === '??';
-				const isDeleted = status !== undefined &&
-					(status[1] === 'D' || (status[0] === 'D' && status[1] === ' '));
-
-				if (isUntracked) {
-					// Untracked files have no HEAD version — just open the file
-					await vscode.commands.executeCommand('vscode.open', fileUri, {
-						preview: false,
-					});
-				} else if (isDeleted) {
-					// Deleted files — show HEAD version (read-only)
-					const headUri = vscode.Uri.from({
-						scheme: 'git-cl-head',
-						path: `/${filePath}`,
-					});
-					await vscode.commands.executeCommand('vscode.open', headUri, {
-						preview: false,
-					});
-				} else if (status) {
-					// Modified/staged files — show diff (HEAD vs working copy)
-					const headUri = vscode.Uri.from({
-						scheme: 'git-cl-head',
-						path: `/${filePath}`,
-					});
-					await vscode.commands.executeCommand('vscode.diff',
-						headUri,
-						fileUri,
-						`${path.basename(filePath)} (Working Tree)`,
-						{ preview: false }
-					);
-				}
-				// Skip files with no git status (clean files)
-
-				opened++;
-			}
-
-			if (opened === 0) {
-				vscode.window.showInformationMessage(
-					`git-cl: No changed files to diff in changelist "${name}".`
-				);
+			const names = resolveChangelistNames(args) ?? await pickChangelistsForAction(scmProvider, 'commit and keep');
+			if (names) {
+				await commitChangelists(scmProvider, gitRoot, names, { keep: true, messageFrom: 'input' });
 			}
 		}
 	);
+
+	const commitChangelistFromFileCmd = registerCommand(
+		'git-cl.commitChangelistFromFile',
+		async (...args: unknown[]) => {
+			const names = resolveChangelistNames(args) ?? await pickChangelistsForAction(scmProvider, 'commit');
+			if (names) {
+				await commitChangelists(scmProvider, gitRoot, names, { keep: false, messageFrom: 'file' });
+			}
+		}
+	);
+
+	const diffCommand = (id: string, mode: DiffMode, action: string) => registerCommand(
+		id,
+		async (...args: unknown[]) => {
+			const names = resolveChangelistNames(args) ?? await pickChangelistsForAction(scmProvider, action);
+			if (names) {
+				await diffChangelists(scmProvider, gitRoot, names, mode);
+			}
+		}
+	);
+	const diffChangelistCmd = diffCommand('git-cl.diffChangelist', 'all', 'diff');
+	const diffChangelistStagedCmd = diffCommand('git-cl.diffChangelistStaged', 'staged', 'diff staged changes of');
+	const diffChangelistBothCmd = diffCommand('git-cl.diffChangelistBoth', 'both', 'diff staged and unstaged changes of');
 
 	const checkoutChangelistCmd = registerCommand(
 		'git-cl.checkoutChangelist',
@@ -1138,8 +927,404 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		}
 	);
 
-	context.subscriptions.push(statusCmd, refreshCmd, pruneCmd, addToChangelistCmd, removeFromChangelistCmd, openFileDiffCmd, moveChangelistCmd, deleteChangelistCmd, deleteAllChangelistsCmd, stageChangelistCmd, unstageChangelistCmd, commitChangelistCmd, diffChangelistCmd, checkoutChangelistCmd, stashChangelistCmd, stashAllChangelistsCmd, unstashChangelistCmd, unstashForceChangelistCmd, unstashAllChangelistsCmd, branchFromChangelistCmd);
+	context.subscriptions.push(statusCmd, refreshCmd, pruneCmd, addToChangelistCmd, removeFromChangelistCmd, openFileDiffCmd, moveChangelistCmd, deleteChangelistCmd, deleteAllChangelistsCmd, stageChangelistCmd, stageAndDeleteChangelistCmd, unstageChangelistCmd, unstageAndDeleteChangelistCmd, commitChangelistCmd, commitAndKeepChangelistCmd, commitChangelistFromFileCmd, diffChangelistCmd, diffChangelistStagedCmd, diffChangelistBothCmd, checkoutChangelistCmd, stashChangelistCmd, stashAllChangelistsCmd, unstashChangelistCmd, unstashForceChangelistCmd, unstashAllChangelistsCmd, branchFromChangelistCmd);
 	outputChannel.appendLine('git-cl extension activated.');
+}
+
+/** The first few of a list of paths, for a message. */
+function listSome(items: readonly string[], max = 5): string {
+	return `${items.slice(0, max).join(', ')}${items.length > max ? ', ...' : ''}`;
+}
+
+/**
+ * The changelists, reloaded, if all of the named ones exist. Otherwise shows
+ * which are missing and returns undefined: as git-cl, nothing is done then.
+ */
+function loadNamedChangelists(
+	scmProvider: ChangelistTreeDataProvider,
+	names: readonly string[],
+	nothingDone: string
+): Readonly<Record<string, readonly string[]>> | undefined {
+	const store = scmProvider.getChangelistStore();
+	store.load();
+	const all = store.getAll();
+	const missing = names.filter(name => !Object.prototype.hasOwnProperty.call(all, name));
+	if (missing.length > 0) {
+		vscode.window.showErrorMessage(
+			`git-cl: ${missing.map(name => `Changelist "${name}" not found.`).join(' ')}${names.length > 1 ? ` ${nothingDone}` : ''}`
+		);
+		return undefined;
+	}
+	return all;
+}
+
+/** A note on untracked files of the changelists, which Git cannot stage or commit yet. */
+function untrackedNote(
+	names: readonly string[],
+	changelists: Readonly<Record<string, readonly string[]>>,
+	status: ReadonlyMap<string, string>
+): string {
+	const untracked = collectFiles(names, changelists, f => status.get(f) === '??');
+	return untracked.length > 0
+		? ` Untracked files are left out until you add them to Git: ${listSome(untracked)}.`
+		: '';
+}
+
+/**
+ * Delete changelists after an operation on them succeeded (the file is
+ * reloaded: it may have changed meanwhile). A changelist whose files changed
+ * since `before`, which the operation worked on, is kept with a warning:
+ * the files added meanwhile were left out of it. Warns if it cannot be saved.
+ */
+function deleteChangelistsAfter(
+	scmProvider: ChangelistTreeDataProvider,
+	names: readonly string[],
+	before: Readonly<Record<string, readonly string[]>>,
+	operation: string
+): void {
+	const store = scmProvider.getChangelistStore();
+	const changed: string[] = [];
+	try {
+		store.load();
+		for (const name of names) {
+			if (JSON.stringify(store.getFiles(name)) === JSON.stringify(before[name] ?? [])) {
+				store.deleteChangelist(name);
+			} else if (store.getFiles(name).length > 0) {
+				changed.push(name);
+			}
+		}
+		store.save();
+	} catch (e: unknown) {
+		const msg = e instanceof Error ? e.message : String(e);
+		vscode.window.showWarningMessage(`git-cl: ${operation} succeeded but failed to update changelist data: ${msg}`);
+		return;
+	}
+	if (changed.length > 0) {
+		vscode.window.showWarningMessage(
+			`git-cl: ${operation} succeeded, but ${changelistLabel(changed)} changed meanwhile, so ${changed.length > 1 ? 'they were' : 'it was'} kept. Check ${changed.length > 1 ? 'their' : 'its'} files and delete ${changed.length > 1 ? 'them' : 'it'} if you no longer need ${changed.length > 1 ? 'them' : 'it'}.`
+		);
+	}
+}
+
+/**
+ * Stage the tracked files with changes of the changelists, as `git cl stage`;
+ * with `deleteAfter`, delete the changelists afterwards (`--delete`).
+ */
+async function stageChangelists(
+	scmProvider: ChangelistTreeDataProvider,
+	gitRoot: string,
+	names: readonly string[],
+	deleteAfter: boolean
+): Promise<void> {
+	const changelists = loadNamedChangelists(scmProvider, names, 'Nothing was staged.');
+	if (!changelists) {
+		return;
+	}
+	const label = changelistLabel(names);
+
+	// git add would mark a file with conflict markers as resolved
+	const gitStatusMap = await readStatusUnlessConflicted(gitRoot, 'stage');
+	if (!gitStatusMap) {
+		return;
+	}
+
+	// Tracked files with changes; untracked ones ("??") need git add first
+	const files = collectFiles(names, changelists, f => {
+		const status = gitStatusMap.get(f);
+		return status !== undefined && status !== '??';
+	});
+	if (files.length === 0) {
+		vscode.window.showInformationMessage(
+			`git-cl: No tracked files with changes to stage in ${label}.${untrackedNote(names, changelists, gitStatusMap)}`
+		);
+		return;
+	}
+
+	// A staged deletion (the old path of a staged rename too) is staged
+	// already and no longer exists, so `git add` would reject it
+	const toAdd = files.filter(f => gitStatusMap.get(f) !== 'D ' && !isRenameSource(gitStatusMap, f));
+	try {
+		await gitAdd(toAdd, gitRoot);
+	} catch (e: unknown) {
+		const msg = e instanceof Error ? e.message : String(e);
+		vscode.window.showErrorMessage(`git-cl: Failed to stage files: ${msg}`);
+		return;
+	}
+
+	if (deleteAfter) {
+		deleteChangelistsAfter(scmProvider, names, changelists, 'Staging');
+	}
+	await scmProvider.refresh();
+}
+
+/**
+ * Unstage the staged files of the changelists, as `git cl unstage`; with
+ * `deleteAfter`, delete the changelists afterwards (`--delete`).
+ */
+async function unstageChangelists(
+	scmProvider: ChangelistTreeDataProvider,
+	gitRoot: string,
+	names: readonly string[],
+	deleteAfter: boolean
+): Promise<void> {
+	const changelists = loadNamedChangelists(scmProvider, names, 'Nothing was unstaged.');
+	if (!changelists) {
+		return;
+	}
+	const label = changelistLabel(names);
+
+	const gitStatusMap = await readStatusUnlessConflicted(gitRoot, 'unstage');
+	if (!gitStatusMap) {
+		return;
+	}
+
+	// A file `git rm --cached` took out of the index is untracked in the
+	// status, but its deletion is staged: the index diff has it
+	let stagedPaths: Set<string>;
+	try {
+		stagedPaths = await getStagedPaths(gitRoot);
+	} catch {
+		vscode.window.showErrorMessage('git-cl: Failed to read the staged changes.');
+		return;
+	}
+	// The first status letter is the index's: a space, or "?" for an
+	// untracked file, means nothing is staged
+	const files = collectFiles(names, changelists, f => {
+		const status = gitStatusMap.get(f);
+		return status !== undefined && (status === '??' ? stagedPaths.has(f) : status[0] !== ' ');
+	});
+	if (files.length === 0) {
+		vscode.window.showInformationMessage(`git-cl: No staged files to unstage in ${label}.`);
+		return;
+	}
+
+	try {
+		await gitReset(files, gitRoot);
+	} catch (e: unknown) {
+		const msg = e instanceof Error ? e.message : String(e);
+		vscode.window.showErrorMessage(`git-cl: Failed to unstage files: ${msg}`);
+		return;
+	}
+
+	if (deleteAfter) {
+		deleteChangelistsAfter(scmProvider, names, changelists, 'Unstaging');
+	}
+	await scmProvider.refresh();
+}
+
+/**
+ * Commit the tracked files with changes of the changelists as one commit,
+ * as `git cl commit`. The message is asked for, or read from a file the user
+ * picks (`-F`). The changelists are deleted afterwards unless `keep` is set
+ * (`--keep`).
+ */
+async function commitChangelists(
+	scmProvider: ChangelistTreeDataProvider,
+	gitRoot: string,
+	names: readonly string[],
+	options: { keep: boolean; messageFrom: 'input' | 'file' }
+): Promise<void> {
+	const changelists = loadNamedChangelists(scmProvider, names, 'Nothing was committed.');
+	if (!changelists) {
+		return;
+	}
+	const label = changelistLabel(names);
+
+	// The commit would take conflict markers in, or finish the merge unresolved
+	const gitStatusMap = await readStatusUnlessConflicted(gitRoot, 'commit');
+	if (!gitStatusMap) {
+		return;
+	}
+
+	// Tracked files with changes; untracked ones ("??") need git add first
+	const trackedFiles = collectFiles(names, changelists, f => {
+		const status = gitStatusMap.get(f);
+		return status !== undefined && status !== '??';
+	});
+	if (trackedFiles.length === 0) {
+		vscode.window.showInformationMessage(
+			`git-cl: No tracked files with changes to commit in ${label}.${untrackedNote(names, changelists, gitStatusMap)}`
+		);
+		return;
+	}
+
+	// Only the changelists' paths are committed, so a staged rename with
+	// one side elsewhere would be committed as just an addition or deletion
+	const split = findSplitRenames(trackedFiles, gitStatusMap);
+	const oldPathsAdded: string[] = [];
+	if (split.length > 0) {
+		const shown = split.slice(0, 3).map(({ present, missing }) => `${present} ↔ ${missing}`).join(', ');
+		// An old path recreated in the work tree would be committed with
+		// its new contents rather than as the staged deletion
+		const recreated = split.some(({ missing, missingIsOld }) => missingIsOld && pathExists(gitRoot, missing));
+		const answer = await vscode.window.showWarningMessage(
+			`${split.length} staged rename(s) have only one side in ${label}: ${shown}${split.length > 3 ? ', ...' : ''}. Committing only one side commits just the addition or the deletion.`,
+			{ modal: true },
+			...(recreated ? [] : ['Include Both Sides']),
+			'Commit Anyway'
+		);
+		if (answer === 'Include Both Sides') {
+			trackedFiles.push(...split.map(({ missing }) => missing));
+			oldPathsAdded.push(...split.filter(r => r.missingIsOld).map(r => r.missing));
+		} else if (answer !== 'Commit Anyway') {
+			return;
+		}
+	}
+
+	let message: string;
+	if (options.messageFrom === 'file') {
+		const picked = await vscode.window.showOpenDialog({
+			title: `Commit message file for ${label}`,
+			openLabel: 'Use as Commit Message',
+			canSelectFiles: true,
+			canSelectFolders: false,
+			canSelectMany: false,
+			defaultUri: vscode.Uri.file(gitRoot),
+		});
+		if (!picked || picked.length === 0) {
+			return;
+		}
+		try {
+			message = readCommitMessageFile(picked[0].fsPath);
+		} catch (e: unknown) {
+			const msg = e instanceof Error ? e.message : String(e);
+			vscode.window.showErrorMessage(`git-cl: Cannot read the commit message from ${picked[0].fsPath}: ${msg}. Nothing was committed.`);
+			return;
+		}
+	} else {
+		const input = await vscode.window.showInputBox({
+			prompt: `Commit message for ${label}`,
+			placeHolder: 'Enter commit message',
+			validateInput: value => {
+				if (!value || value.trim().length === 0) {
+					return 'Commit message cannot be empty';
+				}
+				return null;
+			},
+		});
+		if (!input) {
+			return;
+		}
+		message = input.trim();
+	}
+
+	// Checked again: the old path may have been recreated while the prompt was open
+	const recreatedNow = trackedFiles.find(p => (oldPathsAdded.includes(p) || isRenameSource(gitStatusMap, p)) && pathExists(gitRoot, p));
+	if (recreatedNow !== undefined) {
+		vscode.window.showErrorMessage(
+			`git-cl: "${recreatedNow}" was recreated, so committing it would not commit the rename's deletion. Nothing was committed.`
+		);
+		return;
+	}
+
+	try {
+		await gitCommit(trackedFiles, message, gitRoot);
+	} catch (e: unknown) {
+		const msg = e instanceof Error ? e.message : String(e);
+		vscode.window.showErrorMessage(`git-cl: Commit failed: ${msg}`);
+		return;
+	}
+
+	// Deleted after the commit unless kept, as git-cl does
+	if (!options.keep) {
+		deleteChangelistsAfter(scmProvider, names, changelists, 'Commit');
+	}
+
+	await scmProvider.refresh();
+	vscode.window.showInformationMessage(
+		`git-cl: Committed ${trackedFiles.length} file(s) from ${label}.${options.keep ? ` Kept ${label}.` : ''}`
+	);
+}
+
+/**
+ * A URI for a version of a file of the repository. `snapshot` tells diffs
+ * apart: VS Code keeps a virtual document open under its URI, so a diff
+ * opened again after the file was staged or committed would show the old
+ * content under the same one.
+ */
+function fileVersionUri(gitRoot: string, file: string, version: FileVersion, snapshot: string): vscode.Uri {
+	if (version === 'workingTree') {
+		return vscode.Uri.file(path.join(gitRoot, file));
+	}
+	const scheme = version === 'head' ? HEAD_SCHEME : version === 'index' ? INDEX_SCHEME : EMPTY_SCHEME;
+	return vscode.Uri.from({ scheme, path: `/${file}`, query: snapshot });
+}
+
+/**
+ * Open the changes of the changelists' files in editor tabs, as `git cl diff`
+ * shows them: all changes, the staged ones (`--staged`), or the unstaged and
+ * the staged ones apart (`--both`).
+ */
+async function diffChangelists(
+	scmProvider: ChangelistTreeDataProvider,
+	gitRoot: string,
+	names: readonly string[],
+	mode: DiffMode
+): Promise<void> {
+	const changelists = loadNamedChangelists(scmProvider, names, 'Nothing to diff.');
+	if (!changelists) {
+		return;
+	}
+	const label = changelistLabel(names);
+
+	let gitStatusMap: Map<string, string>;
+	try {
+		gitStatusMap = await getGitStatus(gitRoot);
+	} catch {
+		vscode.window.showErrorMessage('git-cl: Failed to read git status.');
+		return;
+	}
+
+	// A directory entry, which older versions stored, stands for the changed
+	// files in it, as git diff takes it
+	const isDir = realDirChecker(gitRoot);
+	const files = uniqueNames(collectFiles(names, changelists, () => true).flatMap(entry =>
+		gitStatusMap.has(entry) || !isDir(entry)
+			? [entry]
+			: [...gitStatusMap.keys()].filter(f => f.startsWith(`${entry.replace(/\/+$/, '')}/`)).sort()
+	));
+	let stagedPaths = new Set<string>();
+	let conflicted: string[] = [];
+	if (mode !== 'all') {
+		try {
+			stagedPaths = await getStagedPaths(gitRoot);
+		} catch {
+			vscode.window.showErrorMessage('git-cl: Failed to read the staged changes.');
+			return;
+		}
+		// An unmerged file has no single staged version to compare
+		const inChangelists = new Set(files);
+		conflicted = findMergeConflicts(gitStatusMap).filter(f => inChangelists.has(f));
+		if (conflicted.length > 0) {
+			vscode.window.showWarningMessage(
+				`git-cl: Left out of the diff, as they have unresolved merge conflicts: ${listSome(conflicted)}. Open them to resolve the conflicts.`
+			);
+		}
+	}
+
+	const tabs = diffTabs(files, gitStatusMap, mode, stagedPaths);
+	if (tabs.length === 0) {
+		if (conflicted.length === 0) {
+			const what = mode === 'staged' ? 'staged changes' : 'changed files';
+			vscode.window.showInformationMessage(`git-cl: No ${what} to diff in ${label}.`);
+		}
+		return;
+	}
+
+	const snapshot = `v=${Date.now()}`;
+	for (const tab of tabs) {
+		const right = fileVersionUri(gitRoot, tab.file, tab.right, snapshot);
+		if (tab.left === undefined) {
+			await vscode.commands.executeCommand('vscode.open', right, { preview: false });
+		} else {
+			await vscode.commands.executeCommand('vscode.diff',
+				fileVersionUri(gitRoot, tab.file, tab.left, snapshot),
+				right,
+				`${path.basename(tab.file)} (${tab.label})`,
+				{ preview: false }
+			);
+		}
+	}
 }
 
 /**
@@ -1359,15 +1544,6 @@ function resolveChangelistName(
 }
 
 /**
- * Show QuickPick to select a changelist for deletion (command palette flow).
- */
-async function pickChangelistForDeletion(
-	scmProvider: ChangelistTreeDataProvider
-): Promise<string | undefined> {
-	return pickChangelistForAction(scmProvider, 'delete');
-}
-
-/**
  * Show QuickPick to select a changelist for a given action (command palette flow).
  */
 async function pickChangelistForAction(
@@ -1396,19 +1572,65 @@ async function pickChangelistForAction(
 }
 
 /**
- * Delete a changelist after confirming with the user.
+ * Changelist names from context menu args: the changelists selected in the
+ * tree if the clicked one is among them, else the clicked one. Undefined if
+ * not invoked from a changelist node.
  */
-async function deleteChangelistWithConfirmation(
+function resolveChangelistNames(args: unknown[]): string[] | undefined {
+	const clicked = resolveChangelistName(args);
+	if (clicked === undefined) {
+		return undefined;
+	}
+	const selected = Array.isArray(args[1])
+		? args[1].map(node => resolveChangelistName([node])).filter((name): name is string => name !== undefined)
+		: [];
+	return selected.includes(clicked) ? uniqueNames(selected) : [clicked];
+}
+
+/**
+ * Show a QuickPick to select one or more changelists for an action (command
+ * palette flow). Undefined if none is picked.
+ */
+async function pickChangelistsForAction(
 	scmProvider: ChangelistTreeDataProvider,
-	name: string
-): Promise<void> {
+	action: string
+): Promise<string[] | undefined> {
 	const store = scmProvider.getChangelistStore();
 	store.load();
-	const files = store.getFiles(name);
+	const names = store.getNames();
 
-	const message = files.length > 0
-		? `Delete changelist "${name}"? ${files.length} file(s) will be moved to Unassigned.`
-		: `Delete empty changelist "${name}"?`;
+	if (names.length === 0) {
+		vscode.window.showInformationMessage(`git-cl: No changelists to ${action}.`);
+		return undefined;
+	}
+
+	const picked = await vscode.window.showQuickPick(
+		names.map(name => ({ label: name, description: `${store.getFiles(name).length} file(s)` })),
+		{ placeHolder: `Select the changelists to ${action}`, canPickMany: true }
+	);
+
+	return picked && picked.length > 0 ? picked.map(item => item.label) : undefined;
+}
+
+/**
+ * Delete changelists after confirming with the user, as `git cl delete`.
+ */
+async function deleteChangelistsWithConfirmation(
+	scmProvider: ChangelistTreeDataProvider,
+	names: readonly string[]
+): Promise<void> {
+	const changelists = loadNamedChangelists(scmProvider, names, 'Nothing was deleted.');
+	if (!changelists) {
+		return;
+	}
+	const fileCount = names.reduce((sum, name) => sum + changelists[name].length, 0);
+
+	const what = names.length === 1
+		? `${fileCount > 0 ? '' : 'empty '}changelist "${names[0]}"`
+		: `${names.length} changelists (${names.map(name => `"${name}"`).join(', ')})`;
+	const message = fileCount > 0
+		? `Delete ${what}? ${fileCount} file(s) will be moved to Unassigned.`
+		: `Delete ${what}?`;
 
 	const answer = await vscode.window.showWarningMessage(
 		message,
@@ -1420,9 +1642,12 @@ async function deleteChangelistWithConfirmation(
 		return;
 	}
 
+	const store = scmProvider.getChangelistStore();
 	try {
 		store.load(); // the file may have changed while the prompt was open
-		store.deleteChangelist(name);
+		for (const name of names) {
+			store.deleteChangelist(name);
+		}
 		store.save();
 	} catch (e: unknown) {
 		const msg = e instanceof Error ? e.message : String(e);
