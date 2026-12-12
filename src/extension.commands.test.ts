@@ -19,7 +19,11 @@ import * as mock from './test/vscodeMock';
 import type { MockUri } from './test/vscodeMock';
 import { activate } from './extension';
 
-const hasGitCl = spawnSync('git-cl', ['--version'], { encoding: 'utf-8' }).stdout?.startsWith('git-cl 1.') ?? false;
+/** git-cl 1.10 or later, which these scenarios compare with */
+const hasGitCl = (() => {
+	const version = /^git-cl (\d+)\.(\d+)/.exec(spawnSync('git-cl', ['--version'], { encoding: 'utf-8' }).stdout ?? '');
+	return version !== null && (Number(version[1]) > 1 || (Number(version[1]) === 1 && Number(version[2]) >= 10));
+})();
 
 const gitEnv = {
 	...process.env,
@@ -240,6 +244,15 @@ describe('commit several changelists', () => {
 		}
 	});
 
+	it('keeps a changelist that changed while the message was asked for', async () => {
+		mock.answers.inputs = ['Commit cl1'];
+		mock.answers.whileInput = () => addToChangelists({ cl1: ['file1.txt', 'file3.txt'], cl2: ['file2.txt', 'untracked.txt'] });
+		await runOn('git-cl.commitChangelist', ['cl1']);
+		expect(state(ext).head).toBe('M\tfile1.txt\n');
+		expect(state(ext).cl).toEqual({ cl1: ['file1.txt', 'file3.txt'], cl2: ['file2.txt', 'untracked.txt'] });
+		expect(mock.log).toContain('warning: git-cl: Commit succeeded, but changelist "cl1" changed meanwhile, so it was kept. Check its files and delete it if you no longer need it.');
+	});
+
 	it('commits nothing if the message file is empty', async () => {
 		fs.writeFileSync(path.join(root, 'empty.txt'), '  \n');
 		mock.answers.openPath = path.join(root, 'empty.txt');
@@ -374,6 +387,16 @@ describe('diff staged and unstaged changes', () => {
 		await runOn('git-cl.diffChangelistBoth', ['one']);
 		expect(tabs()).toEqual(['staged beta.txt']);
 		expect(mock.log[0]).toMatch(/^warning: git-cl: Left out of the diff, as they have unresolved merge conflicts: alpha\.txt\./);
+	});
+
+	it('reads the versions the tabs compare', async () => {
+		const read = (scheme: string, file: string) =>
+			mock.contentProviders[scheme].provideTextDocumentContent(mock.Uri.from({ scheme, path: `/${file}` }));
+		expect(await read('git-cl-head', 'zeta.txt')).toBe('zeta\n');
+		expect(await read('git-cl-index', 'zeta.txt')).toBe('zeta staged\n');
+		expect(await read('git-cl-index', 'epsilon.txt')).toBe(''); // deleted from the index
+		expect(await read('git-cl-head', 'new.txt')).toBe(''); // not in HEAD
+		expect(await read('git-cl-empty', 'delta.txt')).toBe('');
 	});
 
 	it('says so when there are no staged changes', async () => {

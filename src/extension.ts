@@ -960,19 +960,37 @@ function untrackedNote(
 
 /**
  * Delete changelists after an operation on them succeeded (the file is
- * reloaded: it may have changed meanwhile). Warns if it cannot be saved.
+ * reloaded: it may have changed meanwhile). A changelist whose files changed
+ * since `before`, which the operation worked on, is kept with a warning:
+ * the files added meanwhile were left out of it. Warns if it cannot be saved.
  */
-function deleteChangelistsAfter(scmProvider: ChangelistTreeDataProvider, names: readonly string[], operation: string): void {
+function deleteChangelistsAfter(
+	scmProvider: ChangelistTreeDataProvider,
+	names: readonly string[],
+	before: Readonly<Record<string, readonly string[]>>,
+	operation: string
+): void {
 	const store = scmProvider.getChangelistStore();
+	const changed: string[] = [];
 	try {
 		store.load();
 		for (const name of names) {
-			store.deleteChangelist(name);
+			if (JSON.stringify(store.getFiles(name)) === JSON.stringify(before[name] ?? [])) {
+				store.deleteChangelist(name);
+			} else if (store.getFiles(name).length > 0) {
+				changed.push(name);
+			}
 		}
 		store.save();
 	} catch (e: unknown) {
 		const msg = e instanceof Error ? e.message : String(e);
 		vscode.window.showWarningMessage(`git-cl: ${operation} succeeded but failed to update changelist data: ${msg}`);
+		return;
+	}
+	if (changed.length > 0) {
+		vscode.window.showWarningMessage(
+			`git-cl: ${operation} succeeded, but ${changelistLabel(changed)} changed meanwhile, so ${changed.length > 1 ? 'they were' : 'it was'} kept. Check ${changed.length > 1 ? 'their' : 'its'} files and delete ${changed.length > 1 ? 'them' : 'it'} if you no longer need ${changed.length > 1 ? 'them' : 'it'}.`
+		);
 	}
 }
 
@@ -1022,7 +1040,7 @@ async function stageChangelists(
 	}
 
 	if (deleteAfter) {
-		deleteChangelistsAfter(scmProvider, names, 'Staging');
+		deleteChangelistsAfter(scmProvider, names, changelists, 'Staging');
 	}
 	await scmProvider.refresh();
 }
@@ -1068,7 +1086,7 @@ async function unstageChangelists(
 	}
 
 	if (deleteAfter) {
-		deleteChangelistsAfter(scmProvider, names, 'Unstaging');
+		deleteChangelistsAfter(scmProvider, names, changelists, 'Unstaging');
 	}
 	await scmProvider.refresh();
 }
@@ -1188,7 +1206,7 @@ async function commitChangelists(
 
 	// Deleted after the commit unless kept, as git-cl does
 	if (!options.keep) {
-		deleteChangelistsAfter(scmProvider, names, 'Commit');
+		deleteChangelistsAfter(scmProvider, names, changelists, 'Commit');
 	}
 
 	await scmProvider.refresh();

@@ -15,33 +15,42 @@ export const INDEX_SCHEME = 'git-cl-index';
 export const EMPTY_SCHEME = 'git-cl-empty';
 
 /**
- * TextDocumentContentProvider that returns file content at HEAD.
- * Used for showing diff (HEAD vs working copy) when clicking files.
- */
-/**
  * A file's content at a revision: `HEAD:` or `:0:` (the index). Empty if it
- * is not there, as for a new file in HEAD or a staged deletion in the index.
+ * is not there, as for a new file in HEAD or a staged deletion in the index;
+ * any other failure (a file too large to read, say) is reported, rather than
+ * shown as an empty file.
  */
 class RevisionContentProvider implements vscode.TextDocumentContentProvider {
 	constructor(private readonly gitRoot: string, private readonly revision: 'HEAD:' | ':0:') {}
 
-	provideTextDocumentContent(uri: vscode.Uri): Promise<string> {
-		const relativePath = uri.path.startsWith('/') ? uri.path.slice(1) : uri.path;
-		return new Promise((resolve) => {
-			execFile(
-				'git',
-				['show', `${this.revision}${relativePath}`],
-				{ cwd: this.gitRoot, maxBuffer: 10 * 1024 * 1024 },
-				(error, stdout) => {
-					if (error) {
-						// Not at this revision (new/untracked file, or deleted from the index)
-						resolve('');
-						return;
-					}
-					resolve(stdout);
+	private git(args: string[]): Promise<string> {
+		return new Promise((resolve, reject) => {
+			execFile('git', args, { cwd: this.gitRoot, maxBuffer: 512 * 1024 * 1024 }, (error, stdout, stderr) => {
+				if (error) {
+					reject(new Error(stderr.trim() || error.message));
+					return;
 				}
-			);
+				resolve(stdout);
+			});
 		});
+	}
+
+	async provideTextDocumentContent(uri: vscode.Uri): Promise<string> {
+		const relativePath = uri.path.startsWith('/') ? uri.path.slice(1) : uri.path;
+		const object = `${this.revision}${relativePath}`;
+		try {
+			// Not at this revision (new/untracked file, or deleted from the index)
+			await this.git(['rev-parse', '--verify', '--quiet', object]);
+		} catch {
+			return '';
+		}
+		try {
+			return await this.git(['cat-file', 'blob', object]);
+		} catch (e: unknown) {
+			const msg = e instanceof Error ? e.message : String(e);
+			vscode.window.showErrorMessage(`git-cl: Could not read ${relativePath} from ${this.revision === 'HEAD:' ? 'HEAD' : 'the index'}: ${msg}`);
+			throw e;
+		}
 	}
 }
 

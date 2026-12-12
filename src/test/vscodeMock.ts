@@ -10,6 +10,9 @@ export const handlers: Record<string, (...args: unknown[]) => unknown> = {};
 /** Messages, prompts and pickers shown, in order: "error: ...", "input: ...". */
 export const log: string[] = [];
 
+/** Content providers registered, by URI scheme. */
+export const contentProviders: Record<string, { provideTextDocumentContent(uri: MockUri): string | Promise<string> }> = {};
+
 /** Editor commands run (vscode.open, vscode.diff), with their arguments. */
 export const opened: { command: string; args: unknown[] }[] = [];
 
@@ -23,10 +26,12 @@ export const answers: {
 	picks: string[];
 	/** Path chosen in an open dialog; undefined cancels it. */
 	openPath: string | undefined;
+	/** Run while an input box is open, as another program might meanwhile. */
+	whileInput?: () => void;
 } = { warning: undefined, inputs: [], picks: [], openPath: undefined };
 
 export function resetAnswers(): void {
-	Object.assign(answers, { warning: undefined, inputs: [], picks: [], openPath: undefined });
+	Object.assign(answers, { warning: undefined, inputs: [], picks: [], openPath: undefined, whileInput: undefined });
 	log.length = 0;
 	opened.length = 0;
 }
@@ -92,6 +97,7 @@ export const window = {
 	},
 	showInputBox: async (options?: { prompt?: string; value?: string; validateInput?: (v: string) => unknown }): Promise<string | undefined> => {
 		log.push(`input: ${options?.prompt ?? ''}`);
+		answers.whileInput?.();
 		const value = answers.inputs.length > 0 ? answers.inputs.shift() : options?.value ?? '';
 		if (value !== undefined && options?.validateInput && await options.validateInput(value)) {
 			return undefined; // a real input box does not accept a value its validation rejects
@@ -129,6 +135,9 @@ export const workspace = {
 		return [{ uri: Uri.file(workspaceState.root), name: 'repo', index: 0 }];
 	},
 	createFileSystemWatcher: () => ({ ...disposable, onDidChange: noEvent, onDidCreate: noEvent, onDidDelete: noEvent }),
-	registerTextDocumentContentProvider: () => disposable,
+	registerTextDocumentContentProvider: (scheme: string, provider: { provideTextDocumentContent(uri: MockUri): string | Promise<string> }) => {
+		contentProviders[scheme] = provider;
+		return disposable;
+	},
 	onDidSaveTextDocument: noEvent,
 };
