@@ -65,6 +65,19 @@ const CASE_SENSITIVE_FS = (() => {
 	}
 })();
 
+/** Whether symlinks can be created here (not on Windows without the privilege). */
+const SYMLINKS = (() => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-cl-link-'));
+	try {
+		fs.symlinkSync('x', path.join(dir, 'l'));
+		return true;
+	} catch {
+		return false;
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+})();
+
 const repos: string[] = [];
 function track(repo: string): string {
 	repos.push(repo);
@@ -153,9 +166,13 @@ describe('checkPathsToAdd', () => {
 		repo = track(newRepo());
 		write(repo, 'lib/old.txt');
 		write(repo, 'readme.txt');
-		fs.symlinkSync('lib', path.join(repo, 'liblink'));
-		fs.symlinkSync('/', path.join(repo, 'outside'));
 	});
+
+	/** Symlinks the symlink tests use; they are skipped where these cannot be created */
+	const linkUp = (): void => {
+		fs.symlinkSync('lib', path.join(repo, 'liblink'), 'dir');
+		fs.symlinkSync(path.parse(repo).root, path.join(repo, 'outside'), 'dir');
+	};
 
 	it('refuses a directory and still takes the other paths', () => {
 		const r = checkPathsToAdd(['readme.txt', 'lib'], ctx({ status: new Map([['lib/old.txt', ' M']]) }));
@@ -169,11 +186,13 @@ describe('checkPathsToAdd', () => {
 		expect(checkPathsToAdd(['.'], ctx()).refused[0].reason).toBe('a directory');
 	});
 
-	it('adds a symlink to a directory as a file', () => {
+	it.skipIf(!SYMLINKS)('adds a symlink to a directory as a file', () => {
+		linkUp();
 		expect(checkPathsToAdd(['liblink', 'outside'], ctx()).files).toEqual(['liblink', 'outside']);
 	});
 
-	it('refuses a trailing slash on a symlink to a directory', () => {
+	it.skipIf(!SYMLINKS)('refuses a trailing slash on a symlink to a directory', () => {
+		linkUp();
 		const r = checkPathsToAdd(['liblink/'], ctx({ status: new Map([['lib/old.txt', ' M']]) }));
 		expect(r.files).toEqual([]);
 		expect(r.refused[0].reason).toBe('a symlink to a directory');
@@ -181,12 +200,14 @@ describe('checkPathsToAdd', () => {
 		expect(r.refused[0].details).toContain('  [ M] lib/old.txt');
 	});
 
-	it('says when the target of the symlink is outside the repository', () => {
+	it.skipIf(!SYMLINKS)('says when the target of the symlink is outside the repository', () => {
+		linkUp();
 		const r = checkPathsToAdd(['outside/'], ctx());
 		expect(r.refused[0].details).toContain('Its target is outside the repository.');
 	});
 
-	it('stores a path through a symlinked directory under the real directory', () => {
+	it.skipIf(!SYMLINKS)('stores a path through a symlinked directory under the real directory', () => {
+		linkUp();
 		expect(checkPathsToAdd(['liblink/old.txt'], ctx()).files).toEqual(['lib/old.txt']);
 	});
 
@@ -201,6 +222,13 @@ describe('checkPathsToAdd', () => {
 		const r = checkPathsToAdd(['lib', 'a$b.txt'], ctx({ stored: new Set(['lib', 'a$b.txt']) }));
 		expect(r.files).toEqual(['lib', 'a$b.txt']);
 		expect(r.refused).toEqual([]);
+	});
+
+	it.skipIf(!SYMLINKS)('keeps a path exactly as Git reports it, even where a directory became a symlink', () => {
+		fs.symlinkSync('lib', path.join(repo, 'old'), 'dir');
+		const status = new Map([['old/gone.txt', ' D']]);
+		expect(checkPathsToAdd(['old/gone.txt'], ctx({ status })).files).toEqual(['old/gone.txt']);
+		expect(checkPathsToAdd(['old/gone.txt'], ctx()).files).toEqual(['lib/gone.txt']);
 	});
 
 	it('refuses paths outside the repository and unsafe ones', () => {
@@ -240,6 +268,8 @@ interface Scenario {
 	setup: (repo: string) => void;
 	/** Needs a file system that tells a.txt and A.txt apart */
 	caseSensitiveFs?: boolean;
+	/** Needs symlinks */
+	symlinks?: boolean;
 	/** `git cl add <changelist> <paths...>`, one command each */
 	commands: [string, ...string[]][];
 }
@@ -249,8 +279,8 @@ const linkSetup = (repo: string): void => {
 	write(repo, 'other.txt');
 	write(repo, 'dir/inner.txt');
 	fs.symlinkSync('real.txt', path.join(repo, 'link.txt'));
-	fs.symlinkSync('dir', path.join(repo, 'linkdir'));
-	fs.symlinkSync('/', path.join(repo, 'outside'));
+	fs.symlinkSync('dir', path.join(repo, 'linkdir'), 'dir');
+	fs.symlinkSync(path.parse(repo).root, path.join(repo, 'outside'), 'dir');
 	commitAll(repo, 'initial');
 	fs.symlinkSync('missing', path.join(repo, 'dangling'));
 	write(repo, 'dir/inner.txt', 'changed');
@@ -327,6 +357,7 @@ const scenarios: Scenario[] = [
 	},
 	{
 		name: 'test_symlinks: symlinks are single files; trailing slash refused; path through a symlinked directory',
+		symlinks: true,
 		setup: linkSetup,
 		commands: [
 			['feature', 'link.txt'],
@@ -412,7 +443,7 @@ const scenarios: Scenario[] = [
 
 describe.skipIf(!hasGitCl())('same result as git-cl add', () => {
 	for (const scenario of scenarios) {
-		it.skipIf(scenario.caseSensitiveFs && !CASE_SENSITIVE_FS)(scenario.name, async () => {
+		it.skipIf((scenario.caseSensitiveFs && !CASE_SENSITIVE_FS) || (scenario.symlinks && !SYMLINKS))(scenario.name, async () => {
 			const upstream = track(newRepo());
 			const ours = track(newRepo());
 			scenario.setup(upstream);

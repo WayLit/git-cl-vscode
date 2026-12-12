@@ -13,6 +13,10 @@ import type { ChangelistData } from './changelistStore';
 /** Up to this many changed files under a directory are listed; beyond that only their number (MAX_DIRECTORY_HINT_FILES). */
 const MAX_DIRECTORY_HINT_FILES = 10;
 
+/** A trailing separator; a backslash only counts where it is one (Windows) */
+const TRAILING_SEP = path.sep === '/' ? /\/$/ : /[\\/]$/;
+const TRAILING_SEPS = path.sep === '/' ? /\/+$/ : /[\\/]+$/;
+
 /** Characters git-cl refuses in a path it adds (clutil_sanitize_path). */
 const DANGEROUS_CHARS = /[;|&`$\n\r\0]/;
 
@@ -203,13 +207,21 @@ export function checkPathsToAdd(inputs: readonly string[], ctx: AddCheckContext)
 			invalid();
 			continue;
 		}
-		const abs0 = resolveFile(path.join(root, input === '' ? '.' : input));
-		const rel = path.relative(root, abs0);
-		if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
-			invalid();
-			continue;
+		// A path exactly as Git reports it is kept: resolving it through the
+		// work tree would turn a deleted file under a directory that was
+		// replaced by a symlink into another file
+		const exact = ctx.status.has(input) && path.posix.normalize(input) === input && !input.startsWith('/') && !input.startsWith('../');
+		let sanitized: string;
+		if (exact) {
+			sanitized = input;
+		} else {
+			const rel = path.relative(root, resolveFile(path.join(root, input === '' ? '.' : input)));
+			if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+				invalid();
+				continue;
+			}
+			sanitized = rel === '' ? '.' : rel.split(path.sep).join('/');
 		}
-		let sanitized = rel === '' ? '.' : rel.split(path.sep).join('/');
 		if (DANGEROUS_CHARS.test(sanitized)) {
 			invalid();
 			continue;
@@ -217,7 +229,7 @@ export function checkPathsToAdd(inputs: readonly string[], ctx: AddCheckContext)
 		if (match) {
 			sanitized = match(sanitized);
 		}
-		const abs = resolveFile(path.join(root, sanitized));
+		const abs = exact && sanitized === input ? path.join(root, sanitized) : resolveFile(path.join(root, sanitized));
 
 		const submodule = findSubmodule(sanitized, ctx.submodules);
 		if (submodule) {
@@ -250,10 +262,10 @@ export function checkPathsToAdd(inputs: readonly string[], ctx: AddCheckContext)
 			continue;
 		}
 		// A trailing slash on a symlink to a directory means its contents, not the symlink
-		if (/[\\/]$/.test(input) && input !== '' && isSymlinkToDir(abs)) {
+		if (TRAILING_SEP.test(input) && isSymlinkToDir(abs)) {
 			const details = [
 				`'${input}' is a symlink to a directory. Changelists contain files only.`,
-				`To add the symlink itself, use '${input.replace(/[\\/]+$/, '')}'.`,
+				`To add the symlink itself, use '${input.replace(TRAILING_SEPS, '')}'.`,
 			];
 			let target: string | undefined;
 			try {
