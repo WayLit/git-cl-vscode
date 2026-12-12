@@ -108,6 +108,7 @@ describe('matchCase', () => {
 
 	it('folds case like Python casefold for the letters that differ from upper-casing', () => {
 		expect(matchCase('I.txt', ['\u0131.txt'], repo)).toBe('I.txt'); // dotless i is not I
+		expect(matchCase('\u039c.txt', ['\u00b5.txt'], repo)).toBe('\u00b5.txt'); // micro sign and Greek capital mu
 		expect(matchCase('STRASSE.txt', ['stra\u00dfe.txt'], repo)).toBe('stra\u00dfe.txt');
 	});
 
@@ -234,6 +235,11 @@ describe('checkPathsToAdd', () => {
 		const status = new Map([['old/gone.txt', ' D']]);
 		expect(checkPathsToAdd(['old/gone.txt'], ctx({ status })).files).toEqual(['old/gone.txt']);
 		expect(checkPathsToAdd(['old/gone.txt'], ctx()).files).toEqual(['lib/gone.txt']);
+	});
+
+	it('quotes a submodule path in the staging hint', () => {
+		const r = checkPathsToAdd(['my lib'], ctx({ submodules: ['my lib'] }));
+		expect(r.refused[0].details).toContain("To record its new commit, stage it with Git: git add -- 'my lib'");
 	});
 
 	it('refuses paths outside the repository and unsafe ones', () => {

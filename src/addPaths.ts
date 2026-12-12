@@ -50,11 +50,11 @@ export interface AddCheckContext {
 
 /**
  * Python's str.casefold, as far as JavaScript has it: lower case, plus the
- * two common letters whose folding differs from it. Not toUpperCase first:
+ * few letters whose folding differs from it (sharp s, final sigma, micro sign, long s). Not toUpperCase first:
  * that would join the dotless i with I, which casefold keeps apart.
  */
 function fold(s: string): string {
-	return s.toLowerCase().replace(/ß/g, 'ss').replace(/ς/g, 'σ');
+	return s.toLowerCase().replace(/ß/g, 'ss').replace(/ς/g, 'σ').replace(/µ/g, 'μ').replace(/ſ/g, 's');
 }
 
 /**
@@ -139,6 +139,11 @@ function resolveFile(p: string): string {
 		return resolveLoose(abs);
 	}
 	return path.join(resolveLoose(path.dirname(abs)), name);
+}
+
+/** A path as one shell word, like shlex.quote. */
+function shellQuote(p: string): string {
+	return /^[\w@%+=:,./-]+$/.test(p) ? p : `'${p.replace(/'/g, `'"'"'`)}'`;
 }
 
 /** Port of clutil_is_real_dir: a directory, not a symlink to one. */
@@ -244,7 +249,7 @@ export function checkPathsToAdd(inputs: readonly string[], ctx: AddCheckContext)
 					details: [
 						`'${input}' is a submodule. Changelists contain files only.`,
 						`To group files inside it, use git-cl in the submodule's own repository (${submodule}).`,
-						`To record its new commit, stage it with Git: git add ${submodule}`,
+						`To record its new commit, stage it with Git: git add -- ${shellQuote(submodule)}`,
 					],
 				}
 				: {
