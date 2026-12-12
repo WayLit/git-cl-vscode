@@ -213,10 +213,13 @@ export class ChangelistStore {
 			}
 		}
 
-		// Remove files from any existing changelist (single-ownership)
+		// Remove files from any other changelist (single-ownership); a file already
+		// in the target keeps its place, as in git-cl
 		const fileSet = new Set(sanitized);
 		for (const [clName, clFiles] of Object.entries(this.data)) {
-			this.data[clName] = clFiles.filter(f => !fileSet.has(f));
+			if (clName !== name) {
+				this.data[clName] = clFiles.filter(f => !fileSet.has(f));
+			}
 		}
 
 		// Add to target changelist
