@@ -7,25 +7,32 @@ import { StashStore, StashMetadata, describeStashOrigin } from './stashStore';
 import { MetadataLoadError } from './metadataFile';
 import { findOrphanedStashes, getGitStatus, GitStatusMap, isRenameSource } from './gitUtils';
 
-const HEAD_SCHEME = 'git-cl-head';
+/** Files in HEAD: `git-cl-head:/<path>` */
+export const HEAD_SCHEME = 'git-cl-head';
+/** Files as staged: `git-cl-index:/<path>` */
+export const INDEX_SCHEME = 'git-cl-index';
 
 /**
  * TextDocumentContentProvider that returns file content at HEAD.
  * Used for showing diff (HEAD vs working copy) when clicking files.
  */
-class HeadContentProvider implements vscode.TextDocumentContentProvider {
-	constructor(private readonly gitRoot: string) {}
+/**
+ * A file's content at a revision: `HEAD:` or `:0:` (the index). Empty if it
+ * is not there, as for a new file in HEAD or a staged deletion in the index.
+ */
+class RevisionContentProvider implements vscode.TextDocumentContentProvider {
+	constructor(private readonly gitRoot: string, private readonly revision: 'HEAD:' | ':0:') {}
 
 	provideTextDocumentContent(uri: vscode.Uri): Promise<string> {
 		const relativePath = uri.path.startsWith('/') ? uri.path.slice(1) : uri.path;
 		return new Promise((resolve) => {
 			execFile(
 				'git',
-				['show', `HEAD:${relativePath}`],
+				['show', `${this.revision}${relativePath}`],
 				{ cwd: this.gitRoot, maxBuffer: 10 * 1024 * 1024 },
 				(error, stdout) => {
 					if (error) {
-						// File doesn't exist at HEAD (new/untracked file)
+						// Not at this revision (new/untracked file, or deleted from the index)
 						resolve('');
 						return;
 					}
@@ -102,11 +109,15 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 		this.changelistStore = new ChangelistStore(gitRoot, gitDir);
 		this.stashStore = new StashStore(gitRoot, gitDir);
 
-		// Register HEAD content provider for diffs
+		// Register HEAD and index content providers for diffs
 		this.disposables.push(
 			vscode.workspace.registerTextDocumentContentProvider(
 				HEAD_SCHEME,
-				new HeadContentProvider(gitRoot)
+				new RevisionContentProvider(gitRoot, 'HEAD:')
+			),
+			vscode.workspace.registerTextDocumentContentProvider(
+				INDEX_SCHEME,
+				new RevisionContentProvider(gitRoot, ':0:')
 			)
 		);
 
