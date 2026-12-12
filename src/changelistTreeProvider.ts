@@ -5,6 +5,7 @@ import { execFile } from 'child_process';
 import { ChangelistStore, findStaleEntries, realDirChecker } from './changelistStore';
 import { StashStore, StashMetadata, describeStashOrigin } from './stashStore';
 import { MetadataLoadError } from './metadataFile';
+import { describeRefusals, resolvePathsToAdd } from './addPaths';
 import { findOrphanedStashes, getGitStatus, GitStatusMap, isRenameSource } from './gitUtils';
 
 const HEAD_SCHEME = 'git-cl-head';
@@ -503,8 +504,17 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 			// Reloaded: the cached copy may predate a change by git-cl
 			this.changelistStore.load();
 			this.stashStore.load();
-			this.changelistStore.addFiles(targetChangelist, filePaths, this.stashStore);
-			this.changelistStore.save();
+			// Like `git cl add`: refused paths (a submodule, a directory) are reported, the others still added
+			const { files, refused } = await resolvePathsToAdd(this.gitRoot, filePaths, this.changelistStore.getAll());
+			if (files.length > 0) {
+				this.changelistStore.addFiles(targetChangelist, files, this.stashStore);
+				this.changelistStore.save();
+			}
+			if (refused.length > 0) {
+				const { summary, log } = describeRefusals(refused);
+				log.forEach(line => this.outputChannel?.appendLine(line));
+				vscode.window.showWarningMessage(summary);
+			}
 		} catch (e: unknown) {
 			const msg = e instanceof Error ? e.message : String(e);
 			vscode.window.showErrorMessage(`git-cl: ${msg}`);

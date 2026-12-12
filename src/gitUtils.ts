@@ -223,6 +223,44 @@ export async function getStagedPaths(gitRoot: string): Promise<Set<string>> {
 	}
 }
 
+/**
+ * Paths of the submodules: index entries of mode 160000 (gitlinks), as
+ * git-cl's clutil_get_submodule_paths finds them. Empty if Git fails.
+ */
+export async function getSubmodulePaths(gitRoot: string): Promise<string[]> {
+	try {
+		const output = await execGit(['ls-files', '--stage', '-z'], gitRoot);
+		const paths: string[] = [];
+		for (const entry of output.split('\0')) {
+			const tab = entry.indexOf('\t');
+			if (tab !== -1 && entry.startsWith('160000 ')) {
+				paths.push(entry.slice(tab + 1));
+			}
+		}
+		return paths;
+	} catch {
+		return [];
+	}
+}
+
+/** Paths in the index, as `git ls-files -z` lists them. Empty if Git fails. */
+export async function getIndexPaths(gitRoot: string): Promise<string[]> {
+	try {
+		return await execGitList(['ls-files', '-z'], gitRoot);
+	} catch {
+		return [];
+	}
+}
+
+/** Whether Git treats paths case-insensitively here (core.ignorecase). */
+export async function gitIgnoresCase(gitRoot: string): Promise<boolean> {
+	try {
+		return (await execGit(['config', '--bool', 'core.ignorecase'], gitRoot)).trim() === 'true';
+	} catch {
+		return false;
+	}
+}
+
 /** Unmerged status codes, as git-status(1) lists them. */
 const UNMERGED_CODES = new Set(['UU', 'AA', 'DD', 'AU', 'UA', 'DU', 'UD']);
 

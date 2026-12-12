@@ -320,6 +320,12 @@ describe('ChangelistStore', () => {
 	});
 
 	describe('addFiles', () => {
+		it('keeps the place of a file already in the target changelist, as git-cl does', () => {
+			store.addFiles('feature', ['src/a.ts', 'src/b.ts']);
+			store.addFiles('feature', ['src/a.ts']);
+			expect(store.getFiles('feature')).toEqual(['src/a.ts', 'src/b.ts']);
+		});
+
 		it('adds files to a new changelist', () => {
 			store.addFiles('feature', ['src/a.ts', 'src/b.ts']);
 			expect(store.getFiles('feature')).toEqual(['src/a.ts', 'src/b.ts']);
