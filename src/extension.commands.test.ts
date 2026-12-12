@@ -301,8 +301,7 @@ describe('diff staged and unstaged changes', () => {
 			const right = command === 'vscode.diff' ? second : first;
 			const file = right.scheme === 'file' ? path.relative(ext, right.fsPath) : right.path.slice(1);
 			const left = command === 'vscode.diff' ? first.scheme : undefined;
-			// A deletion opens the version deleted: from the index when unstaged, from HEAD when staged
-			const unstaged = left === 'git-cl-index' || (left === undefined && right.scheme === 'git-cl-index');
+			const unstaged = left === 'git-cl-index';
 			return `${unstaged ? 'unstaged' : 'staged'} ${file}`;
 		});
 	}
@@ -352,6 +351,29 @@ describe('diff staged and unstaged changes', () => {
 	it('opens all changes of several changelists by default', async () => {
 		await runOn('git-cl.diffChangelist', ['one', 'two']);
 		expect(mock.opened.map(({ command }) => command)).toEqual(['vscode.diff', 'vscode.diff', 'vscode.open', 'vscode.open', 'vscode.open', 'vscode.diff']);
+	});
+
+	it('shows the staged deletion of a file git rm --cached kept', async () => {
+		for (const repo of [ext, cli]) {
+			git(repo, 'rm', '--quiet', '--cached', 'alpha.txt');
+		}
+		addToChangelists({ kept: ['alpha.txt'] });
+		await runOn('git-cl.diffChangelistStaged', ['kept']);
+		expect(tabs()).toEqual(['staged alpha.txt']);
+		if (hasGitCl) {
+			expect(diffFiles(gitCl(cli, 'diff', 'kept', '--staged').output)).toEqual(['alpha.txt']);
+		}
+	});
+
+	it('leaves out files with merge conflicts, and says so', async () => {
+		// Replace alpha.txt's index entry with unmerged ones (stages 1 to 3)
+		const blob = git(ext, 'rev-parse', 'HEAD:alpha.txt').trim();
+		execFileSync('git', ['update-index', '--index-info'], { cwd: ext, env: gitEnv, input: `0 ${'0'.repeat(40)}\talpha.txt\n` + [1, 2, 3].map(n => `100644 ${blob} ${n}\talpha.txt\n`).join('') });
+		expect(git(ext, 'status', '--porcelain', 'alpha.txt')).toBe('UU alpha.txt\n');
+		addToChangelists({ one: ['alpha.txt', 'beta.txt'] });
+		await runOn('git-cl.diffChangelistBoth', ['one']);
+		expect(tabs()).toEqual(['staged beta.txt']);
+		expect(mock.log[0]).toMatch(/^warning: git-cl: Left out of the diff, as they have unresolved merge conflicts: alpha\.txt\./);
 	});
 
 	it('says so when there are no staged changes', async () => {

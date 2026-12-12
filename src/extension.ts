@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import { getGitRoot, getGitDir, getGitCommonDir, getGitStatus, gitAdd, gitReset, gitCommit, gitCheckout, gitStashPush, getCurrentBranch, gitCheckoutBranch, gitBranchExists, gitCheckoutExistingBranch, findStashEntry, findStashEntryUnambiguous, findOrphanedStashes, applyStashedChangelist, dropStashCommit, isRenameSource, findSplitRenames, findMergeConflicts, getPathsInHead, isValidBranchName, getStagedPaths } from './gitUtils';
-import { ChangelistTreeDataProvider, HEAD_SCHEME, INDEX_SCHEME, TreeNode, ViewMode } from './changelistTreeProvider';
+import { ChangelistTreeDataProvider, EMPTY_SCHEME, HEAD_SCHEME, INDEX_SCHEME, TreeNode, ViewMode } from './changelistTreeProvider';
 import { changelistLabel, collectFiles, DiffMode, diffTabs, FileVersion, readCommitMessageFile, uniqueNames } from './changelistSelection';
 import { findStaleEntries, realDirChecker, sanitizeFilePath, validateChangelistName } from './changelistStore';
 import { FileCategories, StashMetadata, describeStashOrigin } from './stashStore';
@@ -1197,12 +1197,18 @@ async function commitChangelists(
 	);
 }
 
-/** A URI for a version of a file of the repository. */
-function fileVersionUri(gitRoot: string, file: string, version: FileVersion): vscode.Uri {
+/**
+ * A URI for a version of a file of the repository. `snapshot` tells diffs
+ * apart: VS Code keeps a virtual document open under its URI, so a diff
+ * opened again after the file was staged or committed would show the old
+ * content under the same one.
+ */
+function fileVersionUri(gitRoot: string, file: string, version: FileVersion, snapshot: string): vscode.Uri {
 	if (version === 'workingTree') {
 		return vscode.Uri.file(path.join(gitRoot, file));
 	}
-	return vscode.Uri.from({ scheme: version === 'head' ? HEAD_SCHEME : INDEX_SCHEME, path: `/${file}` });
+	const scheme = version === 'head' ? HEAD_SCHEME : version === 'index' ? INDEX_SCHEME : EMPTY_SCHEME;
+	return vscode.Uri.from({ scheme, path: `/${file}`, query: snapshot });
 }
 
 /**
@@ -1230,20 +1236,43 @@ async function diffChangelists(
 		return;
 	}
 
-	const tabs = diffTabs(collectFiles(names, changelists, () => true), gitStatusMap, mode);
+	const files = collectFiles(names, changelists, () => true);
+	let stagedPaths = new Set<string>();
+	let conflicted: string[] = [];
+	if (mode !== 'all') {
+		try {
+			stagedPaths = await getStagedPaths(gitRoot);
+		} catch {
+			vscode.window.showErrorMessage('git-cl: Failed to read the staged changes.');
+			return;
+		}
+		// An unmerged file has no single staged version to compare
+		const inChangelists = new Set(files);
+		conflicted = findMergeConflicts(gitStatusMap).filter(f => inChangelists.has(f));
+		if (conflicted.length > 0) {
+			vscode.window.showWarningMessage(
+				`git-cl: Left out of the diff, as they have unresolved merge conflicts: ${listSome(conflicted)}. Open them to resolve the conflicts.`
+			);
+		}
+	}
+
+	const tabs = diffTabs(files, gitStatusMap, mode, stagedPaths);
 	if (tabs.length === 0) {
-		const what = mode === 'staged' ? 'staged changes' : 'changed files';
-		vscode.window.showInformationMessage(`git-cl: No ${what} to diff in ${label}.`);
+		if (conflicted.length === 0) {
+			const what = mode === 'staged' ? 'staged changes' : 'changed files';
+			vscode.window.showInformationMessage(`git-cl: No ${what} to diff in ${label}.`);
+		}
 		return;
 	}
 
+	const snapshot = `v=${Date.now()}`;
 	for (const tab of tabs) {
-		const right = fileVersionUri(gitRoot, tab.file, tab.right);
+		const right = fileVersionUri(gitRoot, tab.file, tab.right, snapshot);
 		if (tab.left === undefined) {
 			await vscode.commands.executeCommand('vscode.open', right, { preview: false });
 		} else {
 			await vscode.commands.executeCommand('vscode.diff',
-				fileVersionUri(gitRoot, tab.file, tab.left),
+				fileVersionUri(gitRoot, tab.file, tab.left, snapshot),
 				right,
 				`${path.basename(tab.file)} (${tab.label})`,
 				{ preview: false }

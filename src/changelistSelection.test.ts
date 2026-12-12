@@ -135,7 +135,7 @@ describe('diffTabs', () => {
 			'added.txt: head index (Staged)',
 			'added-changed.txt: head index (Staged)',
 			'added-deleted.txt: head index (Staged)',
-			'staged-deleted.txt: - head (Deleted)',
+			'staged-deleted.txt: head empty (Staged)',
 		]);
 	});
 
@@ -144,18 +144,28 @@ describe('diffTabs', () => {
 			'modified.txt: index workingTree (Unstaged)',
 			'both.txt: index workingTree (Unstaged)',
 			'added-changed.txt: index workingTree (Unstaged)',
-			'added-deleted.txt: - index (Deleted)',
-			'deleted.txt: - index (Deleted)',
+			'added-deleted.txt: index empty (Unstaged)',
+			'deleted.txt: index empty (Unstaged)',
 			'staged.txt: head index (Staged)',
 			'both.txt: head index (Staged)',
 			'added.txt: head index (Staged)',
 			'added-changed.txt: head index (Staged)',
 			'added-deleted.txt: head index (Staged)',
-			'staged-deleted.txt: - head (Deleted)',
+			'staged-deleted.txt: head empty (Staged)',
 		]);
 	});
 
 	it('leaves out files without changes', () => {
 		expect(diffTabs(['clean.txt'], status, 'all')).toEqual([]);
+	});
+
+	it('shows the staged deletion of a file git rm --cached left in the working tree', () => {
+		const tabs = diffTabs(['kept.txt', 'untracked.txt'], new Map([['kept.txt', '??'], ['untracked.txt', '??']]), 'both', new Set(['kept.txt']));
+		expect(tabs).toEqual([{ file: 'kept.txt', left: 'head', right: 'empty', label: 'Staged' }]);
+	});
+
+	it('leaves out unmerged files from staged and unstaged diffs', () => {
+		const conflicts = new Map([['both.txt', 'UU'], ['added.txt', 'AA'], ['deleted.txt', 'DD']]);
+		expect(diffTabs([...conflicts.keys()], conflicts, 'both')).toEqual([]);
 	});
 });

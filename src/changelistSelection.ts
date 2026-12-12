@@ -77,8 +77,8 @@ export function readCommitMessageFile(file: string): string {
 /** Which changes Diff shows: as `git cl diff`, `--staged` and `--both`. */
 export type DiffMode = 'all' | 'staged' | 'both';
 
-/** A version of a file: in HEAD, in the index, or in the working tree. */
-export type FileVersion = 'head' | 'index' | 'workingTree';
+/** A version of a file: in HEAD, in the index, in the working tree, or none (deleted). */
+export type FileVersion = 'head' | 'index' | 'workingTree' | 'empty';
 
 /**
  * One editor tab of a changelist diff: `left` against `right`, or, without
@@ -96,15 +96,24 @@ export interface DiffTab {
  * The tabs to open for the files of a changelist, from their two-letter
  * status (index, then working tree; `??` untracked):
  *
- * - `all`: HEAD against the working tree, staged and unstaged together.
+ * - `all`: HEAD against the working tree, staged and unstaged together. A
+ *   deletion is opened as the version deleted, an untracked file as it is.
  * - `staged`: HEAD against the index, as `git cl diff --staged`.
  * - `both`: the index against the working tree (unstaged changes), then HEAD
  *   against the index (staged changes), as `git cl diff --both` shows them.
  *
- * Files without changes of the kind asked for are left out. A deletion is
- * opened as the version deleted, as Git has nothing to compare it with.
+ * In `staged` and `both`, a deletion is the version deleted against an empty
+ * one. `stagedPaths` are the paths whose index differs from HEAD: a file
+ * that `git rm --cached` took out of the index shows as untracked in the
+ * status, but its deletion is staged. Files without changes of the kind
+ * asked for are left out; so are unmerged ones, which the caller handles.
  */
-export function diffTabs(files: readonly string[], status: ReadonlyMap<string, string>, mode: DiffMode): DiffTab[] {
+export function diffTabs(
+	files: readonly string[],
+	status: ReadonlyMap<string, string>,
+	mode: DiffMode,
+	stagedPaths: ReadonlySet<string> = new Set(),
+): DiffTab[] {
 	const staged: DiffTab[] = [];
 	const unstaged: DiffTab[] = [];
 	const all: DiffTab[] = [];
@@ -123,16 +132,23 @@ export function diffTabs(files: readonly string[], status: ReadonlyMap<string, s
 			}
 			continue;
 		}
+		if (UNMERGED.has(code)) {
+			continue;
+		}
 		if (code === '??') {
-			continue; // untracked: Git has neither staged nor unstaged changes of it
+			// Untracked: nothing unstaged; staged only if the index lost it
+			if (stagedPaths.has(file)) {
+				staged.push({ file, left: 'head', right: 'empty', label: 'Staged' });
+			}
+			continue;
 		}
 		if (code[0] === 'D') {
-			staged.push({ file, right: 'head', label: 'Deleted' });
+			staged.push({ file, left: 'head', right: 'empty', label: 'Staged' });
 		} else if (code[0] !== ' ') {
 			staged.push({ file, left: 'head', right: 'index', label: 'Staged' });
 		}
 		if (code[1] === 'D') {
-			unstaged.push({ file, right: 'index', label: 'Deleted' });
+			unstaged.push({ file, left: 'index', right: 'empty', label: 'Unstaged' });
 		} else if (code[1] !== ' ') {
 			unstaged.push({ file, left: 'index', right: 'workingTree', label: 'Unstaged' });
 		}
@@ -142,3 +158,6 @@ export function diffTabs(files: readonly string[], status: ReadonlyMap<string, s
 	}
 	return mode === 'staged' ? staged : [...unstaged, ...staged];
 }
+
+/** Unmerged status codes, as git-status(1) lists them. */
+const UNMERGED = new Set(['UU', 'AA', 'DD', 'AU', 'UA', 'DU', 'UD']);

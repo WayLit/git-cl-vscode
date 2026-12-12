@@ -11,6 +11,8 @@ import { findOrphanedStashes, getGitStatus, GitStatusMap, isRenameSource } from 
 export const HEAD_SCHEME = 'git-cl-head';
 /** Files as staged: `git-cl-index:/<path>` */
 export const INDEX_SCHEME = 'git-cl-index';
+/** No content: the other side of a deletion. `git-cl-empty:/<path>` */
+export const EMPTY_SCHEME = 'git-cl-empty';
 
 /**
  * TextDocumentContentProvider that returns file content at HEAD.
@@ -118,6 +120,10 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 			vscode.workspace.registerTextDocumentContentProvider(
 				INDEX_SCHEME,
 				new RevisionContentProvider(gitRoot, ':0:')
+			),
+			vscode.workspace.registerTextDocumentContentProvider(
+				EMPTY_SCHEME,
+				{ provideTextDocumentContent: () => '' }
 			)
 		);
 
