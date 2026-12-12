@@ -85,6 +85,10 @@ describe('readCommitMessageFile', () => {
 		expect(readCommitMessageFile(write('x'.repeat(64 * 1024)))).toHaveLength(64 * 1024);
 	});
 
+	it.skipIf(process.platform === 'win32')('refuses a device, which has no size to check', () => {
+		expect(() => readCommitMessageFile('/dev/zero')).toThrow(/not a file/);
+	});
+
 	it('refuses a file that is not UTF-8', () => {
 		expect(() => readCommitMessageFile(write(Buffer.from([0x53, 0xff, 0x0a])))).toThrow(/UTF-8/);
 	});

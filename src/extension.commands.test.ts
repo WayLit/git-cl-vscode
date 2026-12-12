@@ -158,6 +158,23 @@ describe('stage and unstage several changelists', () => {
 		expect(after.cl).toEqual({ other: ['file3.txt'] });
 	});
 
+	it('unstages a removal git rm --cached made, where git-cl leaves it staged', async () => {
+		for (const repo of [ext, cli]) {
+			git(repo, 'add', 'file1.txt');
+			git(repo, 'rm', '--quiet', '--cached', 'file2.txt');
+		}
+		addToChangelists({ removed: ['file1.txt', 'file2.txt'] });
+		await runOn('git-cl.unstageAndDeleteChangelist', ['removed']);
+		const after = state(ext);
+		expect(after.status).toBe(' M file1.txt\n M file2.txt\n M file3.txt\n?? untracked.txt\n');
+		expect(after.cl).toEqual({});
+		if (hasGitCl) {
+			// A deliberate difference: git cl unstage misses the removal, its file being untracked in the status
+			gitCl(cli, 'unstage', 'removed', '--delete');
+			expect(state(cli).status).toContain('D  file2.txt');
+		}
+	});
+
 	it('stages nothing if one of them does not exist', async () => {
 		await runOn('git-cl.stageChangelist', ['list-a', 'no-such-list']);
 		const result = gitCl(cli, 'stage', 'list-a', 'no-such-list');
@@ -397,6 +414,36 @@ describe('diff staged and unstaged changes', () => {
 		expect(await read('git-cl-index', 'epsilon.txt')).toBe(''); // deleted from the index
 		expect(await read('git-cl-head', 'new.txt')).toBe(''); // not in HEAD
 		expect(await read('git-cl-empty', 'delta.txt')).toBe('');
+	});
+
+	it('reads a file that replaced a directory, and a submodule as its commit', async () => {
+		const read = (scheme: string, file: string) =>
+			mock.contentProviders[scheme].provideTextDocumentContent(mock.Uri.from({ scheme, path: `/${file}` }));
+		write(ext, 'dir/inner.txt', 'inner\n');
+		git(ext, 'add', 'dir');
+		git(ext, 'commit', '--quiet', '-m', 'Add dir');
+		git(ext, 'rm', '--quiet', '-r', 'dir');
+		write(ext, 'dir', 'now a file\n');
+		git(ext, 'add', 'dir');
+		const commit = git(ext, 'rev-parse', 'HEAD').trim();
+		git(ext, 'update-index', '--add', '--cacheinfo', `160000,${commit},sub`);
+		expect(await read('git-cl-head', 'dir')).toBe('');
+		expect(await read('git-cl-index', 'dir')).toBe('now a file\n');
+		expect(await read('git-cl-index', 'sub')).toBe(`Subproject commit ${commit}\n`);
+		expect(await read('git-cl-head', 'sub')).toBe('');
+	});
+
+	it('diffs the changed files in a directory entry from an older version', async () => {
+		for (const repo of [ext, cli]) {
+			write(repo, 'sub/inner.txt', 'inner\n');
+			git(repo, 'add', 'sub/inner.txt');
+		}
+		addToChangelists({ legacy: ['sub'] });
+		await runOn('git-cl.diffChangelistStaged', ['legacy']);
+		expect(tabs()).toEqual(['staged sub/inner.txt']);
+		if (hasGitCl) {
+			expect(diffFiles(gitCl(cli, 'diff', 'legacy', '--staged').output)).toEqual(['sub/inner.txt']);
+		}
 	});
 
 	it('says so when there are no staged changes', async () => {

@@ -15,17 +15,22 @@ export const INDEX_SCHEME = 'git-cl-index';
 export const EMPTY_SCHEME = 'git-cl-empty';
 
 /**
- * A file's content at a revision: `HEAD:` or `:0:` (the index). Empty if it
- * is not there, as for a new file in HEAD or a staged deletion in the index;
- * any other failure (a file too large to read, say) is reported, rather than
+ * A file's content at a revision: `HEAD` or the index. Empty if no file is
+ * there: a new file in HEAD, a staged deletion in the index, or a directory
+ * at that path. A submodule shows the commit it records, as `git diff` does.
+ * Any other failure (a file too large to read, say) is reported, rather than
  * shown as an empty file.
  */
 class RevisionContentProvider implements vscode.TextDocumentContentProvider {
-	constructor(private readonly gitRoot: string, private readonly revision: 'HEAD:' | ':0:') {}
+	constructor(private readonly gitRoot: string, private readonly revision: 'HEAD' | 'index') {}
 
 	private git(args: string[]): Promise<string> {
+		// As in gitUtils: these would change how the :(literal) pathspecs read
+		const env = { ...process.env };
+		delete env.GIT_ICASE_PATHSPECS;
+		delete env.GIT_LITERAL_PATHSPECS;
 		return new Promise((resolve, reject) => {
-			execFile('git', args, { cwd: this.gitRoot, maxBuffer: 512 * 1024 * 1024 }, (error, stdout, stderr) => {
+			execFile('git', args, { cwd: this.gitRoot, env, maxBuffer: 512 * 1024 * 1024 }, (error, stdout, stderr) => {
 				if (error) {
 					reject(new Error(stderr.trim() || error.message));
 					return;
@@ -35,20 +40,40 @@ class RevisionContentProvider implements vscode.TextDocumentContentProvider {
 		});
 	}
 
+	/** The entry at the path, as [mode, object id], or undefined. */
+	private async entry(file: string): Promise<[string, string] | undefined> {
+		const pathspec = `:(literal)${file}`;
+		if (this.revision === 'HEAD') {
+			let listing: string;
+			try {
+				listing = await this.git(['ls-tree', '-z', 'HEAD', '--', pathspec]);
+			} catch {
+				return undefined; // no commit yet
+			}
+			// "<mode> <type> <id>\t<path>"; a directory is listed as itself
+			const match = listing.split('\0').map(line => /^(\d+) \S+ (\S+)\t(.*)$/s.exec(line)).find(m => m?.[3] === file);
+			return match ? [match[1], match[2]] : undefined;
+		}
+		// "<mode> <id> <stage>\t<path>"; a directory lists its files, which do not match
+		const listing = await this.git(['ls-files', '-z', '--stage', '--', pathspec]);
+		const match = listing.split('\0').map(line => /^(\d+) (\S+) 0\t(.*)$/s.exec(line)).find(m => m?.[3] === file);
+		return match ? [match[1], match[2]] : undefined;
+	}
+
 	async provideTextDocumentContent(uri: vscode.Uri): Promise<string> {
 		const relativePath = uri.path.startsWith('/') ? uri.path.slice(1) : uri.path;
-		const object = `${this.revision}${relativePath}`;
 		try {
-			// Not at this revision (new/untracked file, or deleted from the index)
-			await this.git(['rev-parse', '--verify', '--quiet', object]);
-		} catch {
-			return '';
-		}
-		try {
-			return await this.git(['cat-file', 'blob', object]);
+			const entry = await this.entry(relativePath);
+			if (!entry || entry[0] === '040000') {
+				return '';
+			}
+			if (entry[0] === '160000') {
+				return `Subproject commit ${entry[1]}\n`;
+			}
+			return await this.git(['cat-file', 'blob', entry[1]]);
 		} catch (e: unknown) {
 			const msg = e instanceof Error ? e.message : String(e);
-			vscode.window.showErrorMessage(`git-cl: Could not read ${relativePath} from ${this.revision === 'HEAD:' ? 'HEAD' : 'the index'}: ${msg}`);
+			vscode.window.showErrorMessage(`git-cl: Could not read ${relativePath} from ${this.revision === 'HEAD' ? 'HEAD' : 'the index'}: ${msg}`);
 			throw e;
 		}
 	}
@@ -124,11 +149,11 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 		this.disposables.push(
 			vscode.workspace.registerTextDocumentContentProvider(
 				HEAD_SCHEME,
-				new RevisionContentProvider(gitRoot, 'HEAD:')
+				new RevisionContentProvider(gitRoot, 'HEAD')
 			),
 			vscode.workspace.registerTextDocumentContentProvider(
 				INDEX_SCHEME,
-				new RevisionContentProvider(gitRoot, ':0:')
+				new RevisionContentProvider(gitRoot, 'index')
 			),
 			vscode.workspace.registerTextDocumentContentProvider(
 				EMPTY_SCHEME,

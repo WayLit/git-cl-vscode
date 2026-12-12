@@ -48,20 +48,32 @@ const MAX_MESSAGE_FILE = 64 * 1024;
  */
 export function readCommitMessageFile(file: string): string {
 	let content: string;
+	let fd: number | undefined;
 	try {
-		const stat = fs.statSync(file);
-		if (!stat.isFile()) {
+		fd = fs.openSync(file, 'r');
+		if (!fs.fstatSync(fd).isFile()) {
 			throw new Error(`${file} is not a file`);
 		}
-		if (stat.size > MAX_MESSAGE_FILE) {
+		// One byte more than allowed, so that a larger file (even one that
+		// grew since it was picked) is refused rather than cut short
+		const buffer = Buffer.alloc(MAX_MESSAGE_FILE + 1);
+		let size = 0;
+		for (let read; size < buffer.length && (read = fs.readSync(fd, buffer, size, buffer.length - size, null)) > 0;) {
+			size += read;
+		}
+		if (size > MAX_MESSAGE_FILE) {
 			throw new Error('the file is larger than 64 KiB');
 		}
-		content = new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(file));
+		content = new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, size));
 	} catch (e: unknown) {
 		if (e instanceof TypeError) {
 			throw new Error('the file is not valid UTF-8');
 		}
 		throw e;
+	} finally {
+		if (fd !== undefined) {
+			fs.closeSync(fd);
+		}
 	}
 	// The line ends of Python's str.splitlines(), which git-cl uses
 	const lines = content.split(/\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]/).map(line => line.trimEnd());

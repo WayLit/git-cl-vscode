@@ -1066,11 +1066,20 @@ async function unstageChangelists(
 		return;
 	}
 
+	// A file `git rm --cached` took out of the index is untracked in the
+	// status, but its deletion is staged: the index diff has it
+	let stagedPaths: Set<string>;
+	try {
+		stagedPaths = await getStagedPaths(gitRoot);
+	} catch {
+		vscode.window.showErrorMessage('git-cl: Failed to read the staged changes.');
+		return;
+	}
 	// The first status letter is the index's: a space, or "?" for an
 	// untracked file, means nothing is staged
 	const files = collectFiles(names, changelists, f => {
 		const status = gitStatusMap.get(f);
-		return status !== undefined && status[0] !== ' ' && status[0] !== '?';
+		return status !== undefined && (status === '??' ? stagedPaths.has(f) : status[0] !== ' ');
 	});
 	if (files.length === 0) {
 		vscode.window.showInformationMessage(`git-cl: No staged files to unstage in ${label}.`);
@@ -1254,7 +1263,14 @@ async function diffChangelists(
 		return;
 	}
 
-	const files = collectFiles(names, changelists, () => true);
+	// A directory entry, which older versions stored, stands for the changed
+	// files in it, as git diff takes it
+	const isDir = realDirChecker(gitRoot);
+	const files = uniqueNames(collectFiles(names, changelists, () => true).flatMap(entry =>
+		gitStatusMap.has(entry) || !isDir(entry)
+			? [entry]
+			: [...gitStatusMap.keys()].filter(f => f.startsWith(`${entry.replace(/\/+$/, '')}/`)).sort()
+	));
 	let stagedPaths = new Set<string>();
 	let conflicted: string[] = [];
 	if (mode !== 'all') {
