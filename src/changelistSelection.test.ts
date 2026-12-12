@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -87,6 +88,12 @@ describe('readCommitMessageFile', () => {
 
 	it.skipIf(process.platform === 'win32')('refuses a device, which has no size to check', () => {
 		expect(() => readCommitMessageFile('/dev/zero')).toThrow(/not a file/);
+	});
+
+	it.skipIf(process.platform === 'win32')('refuses a named pipe without waiting for a writer', () => {
+		const fifo = path.join(dir, 'fifo');
+		execFileSync('mkfifo', [fifo]);
+		expect(() => readCommitMessageFile(fifo)).toThrow(/not a file/);
 	});
 
 	it('refuses a file that is not UTF-8', () => {

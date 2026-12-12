@@ -50,7 +50,8 @@ export function readCommitMessageFile(file: string): string {
 	let content: string;
 	let fd: number | undefined;
 	try {
-		fd = fs.openSync(file, 'r');
+		// Non-blocking: opening a named pipe would otherwise wait for a writer
+		fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
 		if (!fs.fstatSync(fd).isFile()) {
 			throw new Error(`${file} is not a file`);
 		}
