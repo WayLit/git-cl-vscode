@@ -40,6 +40,8 @@ export interface AddCheckContext {
 	submodules: readonly string[];
 	/** Spellings Git knows, when core.ignorecase is true; null otherwise */
 	known: readonly string[] | null;
+	/** Entries already in a changelist: moving one is not adding a new path, so they are not checked */
+	stored?: ReadonlySet<string>;
 }
 
 /** Python's str.casefold, close enough for file names. */
@@ -54,18 +56,38 @@ function fold(s: string): string {
  * leaves the path as given.
  */
 export function matchCase(relPath: string, known: readonly string[], gitRoot: string): string {
-	if (known.includes(relPath)) {
-		return relPath;
-	}
-	const folded = fold(relPath);
-	const matches = [...new Set(known.filter(k => fold(k) === folded))].sort();
-	if (matches.length === 1) {
-		return matches[0];
-	}
-	if (matches.length > 0) {
-		return relPath;
-	}
+	return caseMatcher(known, gitRoot)(relPath);
+}
 
+/** matchCase for many paths: the known spellings are indexed once. */
+export function caseMatcher(known: readonly string[], gitRoot: string): (relPath: string) => string {
+	const exact = new Set(known);
+	const byFolded = new Map<string, Set<string>>();
+	for (const k of exact) {
+		const key = fold(k);
+		const set = byFolded.get(key);
+		if (set) {
+			set.add(k);
+		} else {
+			byFolded.set(key, new Set([k]));
+		}
+	}
+	return (relPath: string): string => {
+		if (exact.has(relPath)) {
+			return relPath;
+		}
+		const matches = byFolded.get(fold(relPath));
+		if (matches && matches.size === 1) {
+			return [...matches][0];
+		}
+		if (matches) {
+			return relPath;
+		}
+		return matchByListing(relPath, gitRoot);
+	};
+}
+
+function matchByListing(relPath: string, gitRoot: string): string {
 	let current = gitRoot;
 	const parts: string[] = [];
 	for (let part of relPath.split('/')) {
@@ -162,8 +184,13 @@ export function checkPathsToAdd(inputs: readonly string[], ctx: AddCheckContext)
 	const refused: RefusedPath[] = [];
 	// git-cl works on the resolved root, so a path through a symlink is stored under its real name
 	const root = resolveLoose(ctx.gitRoot);
+	const match = ctx.known ? caseMatcher(ctx.known, root) : undefined;
 
 	for (const input of inputs) {
+		if (ctx.stored?.has(input)) {
+			files.push(input);
+			continue;
+		}
 		const invalid = (): void => {
 			refused.push({
 				path: input,
@@ -187,8 +214,8 @@ export function checkPathsToAdd(inputs: readonly string[], ctx: AddCheckContext)
 			invalid();
 			continue;
 		}
-		if (ctx.known) {
-			sanitized = matchCase(sanitized, ctx.known, root);
+		if (match) {
+			sanitized = match(sanitized);
 		}
 		const abs = resolveFile(path.join(root, sanitized));
 
@@ -246,22 +273,46 @@ export function checkPathsToAdd(inputs: readonly string[], ctx: AddCheckContext)
 	return { files, refused };
 }
 
+/** What Git says about the repository, read before the changelists are loaded. */
+export interface RepoFacts {
+	gitRoot: string;
+	status: ReadonlyMap<string, string>;
+	submodules: readonly string[];
+	/** Index paths when core.ignorecase is true; null otherwise */
+	indexPaths: readonly string[] | null;
+}
+
 /**
- * Gather what the checks need from the repository, then check the paths.
- * `changelists` are the stored entries, whose spelling also counts as known.
+ * Ask Git first and load the changelists afterwards (see pathsToAdd), so that
+ * a change by git-cl during the Git calls is not overwritten when saving.
  */
-export async function resolvePathsToAdd(
-	gitRoot: string,
-	inputs: readonly string[],
-	changelists: Readonly<ChangelistData>,
-): Promise<PathsToAdd> {
+export async function readRepoFacts(gitRoot: string): Promise<RepoFacts> {
 	const status = await getGitStatus(gitRoot);
 	const submodules = await getSubmodulePaths(gitRoot);
-	let known: string[] | null = null;
-	if (await gitIgnoresCase(gitRoot)) {
-		known = [...await getIndexPaths(gitRoot), ...status.keys(), ...Object.values(changelists).flat()];
-	}
-	return checkPathsToAdd(inputs, { gitRoot, status, submodules, known });
+	const indexPaths = await gitIgnoresCase(gitRoot) ? await getIndexPaths(gitRoot) : null;
+	return { gitRoot, status, submodules, indexPaths };
+}
+
+/**
+ * Check paths against facts from readRepoFacts. `changelists` are the freshly
+ * loaded entries, whose spelling also counts as known; `keepStored` accepts
+ * the entries that are already stored as they are (drag and drop moves them).
+ */
+export function pathsToAdd(
+	facts: RepoFacts,
+	inputs: readonly string[],
+	changelists: Readonly<ChangelistData>,
+	keepStored = false,
+): PathsToAdd {
+	const stored = Object.values(changelists).flat();
+	const known = facts.indexPaths ? [...facts.indexPaths, ...facts.status.keys(), ...stored] : null;
+	return checkPathsToAdd(inputs, {
+		gitRoot: facts.gitRoot,
+		status: facts.status,
+		submodules: facts.submodules,
+		known,
+		stored: keepStored ? new Set(stored) : undefined,
+	});
 }
 
 /** One line for a notification, and the full text for the output channel. */

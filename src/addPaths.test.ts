@@ -12,7 +12,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { ChangelistStore } from './changelistStore';
-import { checkPathsToAdd, describeRefusals, directoryHint, findSubmodule, matchCase, resolvePathsToAdd } from './addPaths';
+import { checkPathsToAdd, describeRefusals, directoryHint, findSubmodule, matchCase, pathsToAdd, readRepoFacts } from './addPaths';
 
 function git(cwd: string, ...args: string[]): string {
 	return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] });
@@ -41,7 +41,7 @@ function commitAll(repo: string, message = 'commit'): void {
 async function extensionAdd(repo: string, name: string, files: string[]): Promise<string[]> {
 	const store = new ChangelistStore(repo);
 	store.load();
-	const { files: ok, refused } = await resolvePathsToAdd(repo, files, store.getAll());
+	const { files: ok, refused } = pathsToAdd(await readRepoFacts(repo), files, store.getAll());
 	if (ok.length > 0) {
 		store.addFiles(name, ok);
 		store.save();
@@ -53,6 +53,17 @@ function readCl(repo: string): unknown {
 	const file = path.join(repo, '.git', 'cl.json');
 	return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf-8')) : {};
 }
+
+/** Whether the temporary directory tells `a` and `A` apart (not on the default macOS or Windows volumes). */
+const CASE_SENSITIVE_FS = (() => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-cl-case-'));
+	try {
+		fs.writeFileSync(path.join(dir, 'a'), '');
+		return !fs.existsSync(path.join(dir, 'A'));
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+})();
 
 const repos: string[] = [];
 function track(repo: string): string {
@@ -91,7 +102,7 @@ describe('matchCase', () => {
 		expect(matchCase('docs/new.txt', [], repo)).toBe('docs/new.txt'); // a component that does not match leaves the whole path as given
 	});
 
-	it('leaves a component with several listing matches as given', () => {
+	it.skipIf(!CASE_SENSITIVE_FS)('leaves a component with several listing matches as given', () => {
 		write(repo, 'a.txt');
 		write(repo, 'A.txt');
 		expect(matchCase('A.TXT', [], repo)).toBe('A.TXT');
@@ -186,6 +197,12 @@ describe('checkPathsToAdd', () => {
 		expect(r.refused.map(x => x.reason)).toEqual(['a submodule', 'inside the submodule sub']);
 	});
 
+	it('accepts an entry already stored when asked to keep stored entries (a move, not a new path)', () => {
+		const r = checkPathsToAdd(['lib', 'a$b.txt'], ctx({ stored: new Set(['lib', 'a$b.txt']) }));
+		expect(r.files).toEqual(['lib', 'a$b.txt']);
+		expect(r.refused).toEqual([]);
+	});
+
 	it('refuses paths outside the repository and unsafe ones', () => {
 		const r = checkPathsToAdd(['../x.txt', 'a;b.txt', '/etc/passwd', 'readme.txt'], ctx());
 		expect(r.files).toEqual(['readme.txt']);
@@ -221,6 +238,8 @@ function gitClAdd(repo: string, name: string, files: string[]): { status: number
 interface Scenario {
 	name: string;
 	setup: (repo: string) => void;
+	/** Needs a file system that tells a.txt and A.txt apart */
+	caseSensitiveFs?: boolean;
 	/** `git cl add <changelist> <paths...>`, one command each */
 	commands: [string, ...string[]][];
 }
@@ -340,6 +359,7 @@ const scenarios: Scenario[] = [
 	},
 	{
 		name: 'test_ignorecase: ambiguous spellings and unknown paths are stored as given',
+		caseSensitiveFs: true,
 		setup: repo => {
 			write(repo, 'a.txt', 'lower');
 			write(repo, 'A.txt', 'upper');
@@ -392,7 +412,7 @@ const scenarios: Scenario[] = [
 
 describe.skipIf(!hasGitCl())('same result as git-cl add', () => {
 	for (const scenario of scenarios) {
-		it(scenario.name, async () => {
+		it.skipIf(scenario.caseSensitiveFs && !CASE_SENSITIVE_FS)(scenario.name, async () => {
 			const upstream = track(newRepo());
 			const ours = track(newRepo());
 			scenario.setup(upstream);
@@ -410,7 +430,7 @@ describe.skipIf(!hasGitCl())('same result as git-cl add', () => {
 				if (refused.length > 0) {
 					const store = new ChangelistStore(ours);
 					store.load();
-					const { refused: details } = await resolvePathsToAdd(ours, files, store.getAll());
+					const { refused: details } = pathsToAdd(await readRepoFacts(ours), files, store.getAll());
 					expect(listed(details.flatMap(d => d.details).join('\n')), `${label}: hint`).toEqual(listed(expected.stderr));
 				}
 			}

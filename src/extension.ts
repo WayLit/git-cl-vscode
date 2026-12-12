@@ -6,7 +6,7 @@ import { ChangelistTreeDataProvider, TreeNode, ViewMode } from './changelistTree
 import { findStaleEntries, realDirChecker, sanitizeFilePath, validateChangelistName } from './changelistStore';
 import { FileCategories, StashMetadata, describeStashOrigin } from './stashStore';
 import { MetadataLoadError } from './metadataFile';
-import { describeRefusals, resolvePathsToAdd } from './addPaths';
+import { describeRefusals, pathsToAdd, readRepoFacts } from './addPaths';
 
 /**
  * Earlier versions kept changelists in the directory shared by all worktrees;
@@ -222,13 +222,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			}
 
 			try {
+				// Git is asked first, so that the files are loaded right before they are changed
+				const facts = await readRepoFacts(gitRoot);
 				// Reloaded: git-cl may have changed the files while the picker was open
 				const store = scmProvider.getChangelistStore();
 				store.load();
 				const stashStore = scmProvider.getStashStore();
 				stashStore.load();
 				// Like `git cl add`: refused paths are reported, the others are still added
-				const { files, refused } = await resolvePathsToAdd(gitRoot, filePaths, store.getAll());
+				const { files, refused } = pathsToAdd(facts, filePaths, store.getAll());
 				if (files.length > 0) {
 					store.addFiles(changelistName, files, stashStore);
 					store.save();

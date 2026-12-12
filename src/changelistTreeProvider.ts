@@ -5,7 +5,7 @@ import { execFile } from 'child_process';
 import { ChangelistStore, findStaleEntries, realDirChecker } from './changelistStore';
 import { StashStore, StashMetadata, describeStashOrigin } from './stashStore';
 import { MetadataLoadError } from './metadataFile';
-import { describeRefusals, resolvePathsToAdd } from './addPaths';
+import { describeRefusals, pathsToAdd, readRepoFacts } from './addPaths';
 import { findOrphanedStashes, getGitStatus, GitStatusMap, isRenameSource } from './gitUtils';
 
 const HEAD_SCHEME = 'git-cl-head';
@@ -501,11 +501,14 @@ export class ChangelistTreeDataProvider implements vscode.TreeDataProvider<TreeN
 		}
 
 		try {
+			// Git is asked first, so that the files are loaded right before they are changed
+			const facts = await readRepoFacts(this.gitRoot);
 			// Reloaded: the cached copy may predate a change by git-cl
 			this.changelistStore.load();
 			this.stashStore.load();
-			// Like `git cl add`: refused paths (a submodule, a directory) are reported, the others still added
-			const { files, refused } = await resolvePathsToAdd(this.gitRoot, filePaths, this.changelistStore.getAll());
+			// Like `git cl add`: refused paths (a submodule, a directory) are reported, the others still added.
+			// Entries already in a changelist are only moved.
+			const { files, refused } = pathsToAdd(facts, filePaths, this.changelistStore.getAll(), true);
 			if (files.length > 0) {
 				this.changelistStore.addFiles(targetChangelist, files, this.stashStore);
 				this.changelistStore.save();
